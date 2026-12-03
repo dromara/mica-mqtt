@@ -259,6 +259,43 @@ public class MqttServerPluginImpl implements Plugin {
 		if (mqttServerProperties.isDebug()) {
 			serverCreator.debug();
 		}
+		// 持久会话与离线消息
+		Boolean enablePersistentSession = mqttServerProperties.getEnablePersistentSession();
+		if (enablePersistentSession != null) {
+			serverCreator.enablePersistentSession(enablePersistentSession);
+		}
+		Integer maxOfflineQueueSize = mqttServerProperties.getMaxOfflineQueueSize();
+		if (maxOfflineQueueSize != null) {
+			serverCreator.maxOfflineQueueSize(maxOfflineQueueSize);
+		}
+		Long offlineMessageTtlSeconds = mqttServerProperties.getOfflineMessageTtlSeconds();
+		if (offlineMessageTtlSeconds != null) {
+			serverCreator.offlineMessageTtlSeconds(offlineMessageTtlSeconds);
+		}
+		Boolean mqueueStoreQos0 = mqttServerProperties.getMqueueStoreQos0();
+		if (mqueueStoreQos0 != null) {
+			serverCreator.mqueueStoreQos0(mqueueStoreQos0);
+		}
+		Long sessionExpiryIntervalSeconds = mqttServerProperties.getSessionExpiryIntervalSeconds();
+		if (sessionExpiryIntervalSeconds != null) {
+			serverCreator.sessionExpiryIntervalSeconds(sessionExpiryIntervalSeconds);
+		}
+		Long v311IdleSessionTimeoutSeconds = mqttServerProperties.getV311IdleSessionTimeoutSeconds();
+		if (v311IdleSessionTimeoutSeconds != null) {
+			serverCreator.v311IdleSessionTimeoutSeconds(v311IdleSessionTimeoutSeconds);
+		}
+		Integer maxInflightPerSession = mqttServerProperties.getMaxInflightPerSession();
+		if (maxInflightPerSession != null) {
+			serverCreator.maxInflightPerSession(maxInflightPerSession);
+		}
+		Integer publishRetryCount = mqttServerProperties.getPublishRetryCount();
+		if (publishRetryCount != null) {
+			serverCreator.publishRetryCount(publishRetryCount);
+		}
+		Integer publishRetryIntervalSecs = mqttServerProperties.getPublishRetryIntervalSecs();
+		if (publishRetryIntervalSecs != null) {
+			serverCreator.publishRetryIntervalSecs(publishRetryIntervalSecs);
+		}
 		// tio 编解码等线程数
 		Integer tioExecutorSize = mqttServerProperties.getTioExecutorSize();
 		if (tioExecutorSize != null && tioExecutorSize > 0) {

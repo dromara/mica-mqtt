@@ -36,6 +36,7 @@ import org.dromara.mica.mqtt.codec.message.header.MqttPublishVariableHeader;
 import org.dromara.mica.mqtt.codec.properties.MqttProperties;
 import org.dromara.mica.mqtt.core.common.MqttPendingPublish;
 import org.dromara.mica.mqtt.core.common.MqttPendingQos2Publish;
+import org.dromara.mica.mqtt.core.common.RetryProcessor;
 import org.dromara.mica.mqtt.core.common.TopicFilter;
 import org.dromara.mica.mqtt.core.common.TopicFilterType;
 import org.dromara.mica.mqtt.core.server.model.Message;
@@ -74,6 +75,11 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 	private static final Logger logger = LoggerFactory.getLogger(ClusterMqttSessionManager.class);
 	private final IMqttSessionManager delegate;
 	private final MqttClusterManager clusterManager;
+	/**
+	 * 集群 inflight 补发时使用的 QoS1/2 重传策略，与服务端保持一致。
+	 */
+	private int publishRetryCount = RetryProcessor.DEFAULT_PUBLISH_RETRY_COUNT;
+	private int publishRetryIntervalSecs = RetryProcessor.DEFAULT_PUBLISH_RETRY_INTERVAL_SECS;
 	/**
 	 * clientId → 归属节点 id。
 	 * <p>
@@ -130,6 +136,17 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 	public ClusterMqttSessionManager(IMqttSessionManager delegate, MqttClusterManager clusterManager) {
 		this.delegate = delegate;
 		this.clusterManager = clusterManager;
+	}
+
+	/**
+	 * 设置集群 inflight 补发使用的 QoS1/2 重传策略，与服务端配置保持一致。
+	 *
+	 * @param publishRetryCount     重传次数上限
+	 * @param publishRetryIntervalSecs 重传间隔（秒）
+	 */
+	public void setRetryPolicy(int publishRetryCount, int publishRetryIntervalSecs) {
+		this.publishRetryCount = publishRetryCount;
+		this.publishRetryIntervalSecs = publishRetryIntervalSecs;
 	}
 
 	/**
@@ -988,6 +1005,7 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 				.messageId(entry.getPacketId())
 				.build();
 			MqttPendingPublish pending = new MqttPendingPublish(message, qos);
+			pending.setRetryPolicy(this.publishRetryCount, this.publishRetryIntervalSecs);
 			MqttMessage replayMessage = message;
 			if (entry.getPhase() == InflightStore.PHASE_PUBREL) {
 				MqttFixedHeader fixedHeader = new MqttFixedHeader(

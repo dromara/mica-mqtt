@@ -36,6 +36,7 @@ import org.dromara.mica.mqtt.codec.MqttVersion;
 import org.dromara.mica.mqtt.codec.codes.MqttConnectReasonCode;
 import org.dromara.mica.mqtt.codec.message.builder.MqttTopicSubscription;
 import org.dromara.mica.mqtt.codec.properties.MqttProperties;
+import org.dromara.mica.mqtt.core.common.RetryProcessor;
 import org.dromara.mica.mqtt.core.serializer.MqttJsonSerializer;
 import org.dromara.mica.mqtt.core.serializer.MqttSerializer;
 
@@ -244,6 +245,16 @@ public final class MqttClientCreator {
 	 */
 	private int pendingPublishQueueSize = 10;
 	/**
+	 * QoS1/2 消息重传次数上限（首次发送之后最多再重传几次），<= 0 表示不重传，默认：5
+	 * <p>
+	 * 重传次数耗尽不代表消息被丢弃：消息仍保留在客户端 session 中，重连时会补发。
+	 */
+	private int publishRetryCount = RetryProcessor.DEFAULT_PUBLISH_RETRY_COUNT;
+	/**
+	 * QoS1/2 消息重传间隔（秒），默认：10
+	 */
+	private int publishRetryIntervalSecs = RetryProcessor.DEFAULT_PUBLISH_RETRY_INTERVAL_SECS;
+	/**
 	 * 线程池关闭等待超时时间（秒），默认 {@link TioConfig#DEFAULT_SHUTDOWN_TIMEOUT_SEC}。
 	 * <p>
 	 * 客户端最多只持有一个连接，disconnect 处理通常毫秒级完成，默认值已经足够。
@@ -425,6 +436,36 @@ public final class MqttClientCreator {
 
 	public int getPendingPublishQueueSize() {
 		return pendingPublishQueueSize;
+	}
+
+	public int getPublishRetryCount() {
+		return publishRetryCount;
+	}
+
+	public int getPublishRetryIntervalSecs() {
+		return publishRetryIntervalSecs;
+	}
+
+	/**
+	 * 设置 QoS1/2 消息重传次数上限。
+	 *
+	 * @param publishRetryCount 重传次数上限，<= 0 表示不重传
+	 * @return this
+	 */
+	public MqttClientCreator publishRetryCount(int publishRetryCount) {
+		this.publishRetryCount = publishRetryCount;
+		return this;
+	}
+
+	/**
+	 * 设置 QoS1/2 消息重传间隔。
+	 *
+	 * @param publishRetryIntervalSecs 重传间隔（秒）
+	 * @return this
+	 */
+	public MqttClientCreator publishRetryIntervalSecs(int publishRetryIntervalSecs) {
+		this.publishRetryIntervalSecs = publishRetryIntervalSecs;
+		return this;
 	}
 
 	public MqttClientCreator name(String name) {

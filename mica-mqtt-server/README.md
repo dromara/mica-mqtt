@@ -135,6 +135,10 @@ MqttServer mqttServer = MqttServer.create()
     .v311IdleSessionTimeoutSeconds(0)
     // 每会话在途消息上限，<= 0 表示不限制，默认 1000
     .maxInflightPerSession(1000)
+    // QoS1/2 重传次数上限（首次发送之后最多再重传几次），<= 0 表示不重传，默认 5
+    .publishRetryCount(5)
+    // QoS1/2 重传间隔（秒），默认 10
+    .publishRetryIntervalSecs(10)
     .start();
 ```
 
@@ -148,8 +152,26 @@ MqttServer mqttServer = MqttServer.create()
 | MQTT 5 `Clean Start = 0`，`Session Expiry Interval > 0` | 是 | 服务端仍有该会话时为 1 |
 | MQTT 5 `Session Expiry Interval = 0` | 否（连接结束即结束） | 0 |
 
+> ⚠️ **MQTT 3.1.1 客户端必须同时配 `v311IdleSessionTimeoutSeconds`**：3.1.1 没有
+> Session Expiry Interval 属性，服务端用 `v311IdleSessionTimeoutSeconds` 决定会话保留时长，
+> 默认 0 表示"不保留"。此时即使客户端传了 `Clean Session = 0`，会话仍按非持久处理，
+> 离线期间的 QoS1/2 消息会被直接丢弃（日志里会有一条 WARN 提示如何处理）。
+> 需要离线消息时，请把它配成一个大于 0 的秒数。
+
 > 离线消息与会话状态由 `IMqttSessionManager` 承载，默认实现 `InMemoryMqttSessionManager` 是进程内存储，
 > 服务重启后会话与离线消息丢失。需要持久化可自行实现 `IMqttSessionManager` 接入 Redis / H2。
+
+## QoS1/2 投递保证（2.7.0）
+
+- **服务端 → 订阅端**：订阅端在线时消息进入在途窗口，未收到 PUBACK / PUBCOMP 会按
+  `publishRetryCount` × `publishRetryIntervalSecs` 重传；重传次数耗尽后消息**仍保留在会话里**，
+  订阅端重连时补发（`PUBLISH` 置 `DUP=1`），离线队列也会一并回放。
+- **订阅端离线**：只有持久会话才会缓存离线消息（见上一节的判定规则）。
+- **订阅端在线但消费不过来**：在途数达到 `Receive Maximum` 后消息进入 backlog 队列；
+  离线队列或 backlog 溢出时丢最旧的一条，日志会输出 WARN。
+- **发布端 → 服务端**：客户端断线重连后会补发未确认的 QoS1/2 消息
+  （已收到 PUBREC 的补发 `PUBREL`，其余补发置 `DUP=1` 的 `PUBLISH`），不再随旧连接一起消失。
+- **broker 重启**：单机模式会话状态在内存里，重启即丢；集群模式可用 `H2InflightStore` 持久化在途消息。
 
 ## http 和 websocket 依赖（2.4.2或之前版本需要该步骤）：
 

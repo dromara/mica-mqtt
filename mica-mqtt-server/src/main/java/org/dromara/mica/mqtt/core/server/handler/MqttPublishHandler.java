@@ -112,6 +112,8 @@ public class MqttPublishHandler extends AbstractMqttMessageHandler {
 						packetId, MqttPubRecReasonCode.SUCCESS.value(), MqttProperties.NO_PROPERTIES);
 					MqttMessage pubRecMessage = new MqttMessage(pubRecFixedHeader, pubRecVariableHeader);
 					MqttPendingQos2Publish pendingQos2Publish = new MqttPendingQos2Publish(message, pubRecMessage);
+					pendingQos2Publish.setRetryPolicy(
+						serverCreator.getPublishRetryCount(), serverCreator.getPublishRetryIntervalSecs());
 					sessionManager.addPendingQos2Publish(clientId, packetId, pendingQos2Publish);
 					pendingQos2Publish.startPubRecRetransmitTimer(taskService, context);
 					boolean resultPubRec = Tio.send(context, pubRecMessage);
@@ -143,6 +145,8 @@ public class MqttPublishHandler extends AbstractMqttMessageHandler {
 				packetId, MqttPubRecReasonCode.NOT_AUTHORIZED.value(), MqttProperties.NO_PROPERTIES);
 			MqttMessage pubRecMessage = new MqttMessage(pubRecFixedHeader, pubRecVariableHeader);
 			MqttPendingQos2Publish pendingQos2Publish = new MqttPendingQos2Publish(message, pubRecMessage);
+			pendingQos2Publish.setRetryPolicy(
+				serverCreator.getPublishRetryCount(), serverCreator.getPublishRetryIntervalSecs());
 			sessionManager.addPendingQos2Publish(clientId, packetId, pendingQos2Publish);
 			pendingQos2Publish.startPubRecRetransmitTimer(taskService, context);
 			boolean result = Tio.send(context, pubRecMessage);

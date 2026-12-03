@@ -17,6 +17,8 @@
 package org.dromara.mica.mqtt.core.server.session;
 
 import org.dromara.mica.mqtt.core.server.model.Message;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -36,6 +38,7 @@ import java.util.Deque;
  * @author wcmzllx
  */
 public class MqttSessionState {
+	private static final Logger logger = LoggerFactory.getLogger(MqttSessionState.class);
 	/**
 	 * MQTT 5.0 Session Expiry Interval 的"不限期"取值（spec 3.1.2.11.4）。
 	 */
@@ -153,7 +156,9 @@ public class MqttSessionState {
 			return false;
 		}
 		while (offlineQueue.size() >= maxOfflineQueueSize) {
-			offlineQueue.pollFirst();
+			Message dropped = offlineQueue.pollFirst();
+			logger.warn("Mqtt offline queue full, oldest message dropped. clientId:{} topic:{} maxOfflineQueueSize:{}",
+				clientId, dropped.getTopic(), maxOfflineQueueSize);
 		}
 		offlineQueue.addLast(message);
 		return true;

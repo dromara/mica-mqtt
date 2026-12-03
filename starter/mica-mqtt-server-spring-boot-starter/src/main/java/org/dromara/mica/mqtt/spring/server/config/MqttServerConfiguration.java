@@ -153,6 +153,14 @@ public class MqttServerConfiguration {
 		if (maxInflightPerSession != null) {
 			serverCreator.maxInflightPerSession(maxInflightPerSession);
 		}
+		Integer publishRetryCount = mqttServerProperties.getPublishRetryCount();
+		if (publishRetryCount != null) {
+			serverCreator.publishRetryCount(publishRetryCount);
+		}
+		Integer publishRetryIntervalSecs = mqttServerProperties.getPublishRetryIntervalSecs();
+		if (publishRetryIntervalSecs != null) {
+			serverCreator.publishRetryIntervalSecs(publishRetryIntervalSecs);
+		}
 		// tio 编解码等线程数
 		Integer tioExecutorSize = mqttServerProperties.getTioExecutorSize();
 		if (tioExecutorSize != null && tioExecutorSize > 0) {

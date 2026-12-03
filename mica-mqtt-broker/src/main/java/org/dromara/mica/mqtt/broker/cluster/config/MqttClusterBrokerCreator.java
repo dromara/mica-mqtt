@@ -468,6 +468,9 @@ public class MqttClusterBrokerCreator {
 		}
 
 		clusterSessionManager = new ClusterMqttSessionManager(delegateSessionManager, clusterManager);
+		// inflight 补发与普通投递使用同一套重传策略
+		clusterSessionManager.setRetryPolicy(
+			serverCreator.getPublishRetryCount(), serverCreator.getPublishRetryIntervalSecs());
 		clusterManager.setSessionManager(clusterSessionManager);
 		serverCreator.sessionManager(clusterSessionManager);
 

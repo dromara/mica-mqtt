@@ -21,6 +21,8 @@ import org.dromara.mica.mqtt.core.common.MqttPendingQos2Publish;
 import org.dromara.mica.mqtt.core.common.TopicFilter;
 import org.dromara.mica.mqtt.core.server.model.Message;
 import org.dromara.mica.mqtt.core.server.model.Subscribe;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -38,6 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * @author L.cm
  */
 public class InMemoryMqttSessionManager implements IMqttSessionManager {
+	private static final Logger logger = LoggerFactory.getLogger(InMemoryMqttSessionManager.class);
 	/**
 	 * messageId 存储 clientId: messageId
 	 */
@@ -149,6 +152,8 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 			}
 			data.remove(oldest);
 			clearPubRecReceived(clientId, oldest);
+			logger.warn("Mqtt inflight window full, oldest in-flight message dropped. clientId:{} packetId:{} maxInflightPerSession:{}",
+				clientId, oldest, maxInflightPerSession);
 		}
 		data.put(messageId, pendingPublish);
 	}

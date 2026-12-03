@@ -104,6 +104,14 @@ public class MqttServerProperties {
 	 */
 	private Integer maxInflightPerSession;
 	/**
+	 * QoS1/2 消息重传次数上限（首次发送之后最多再重传几次），&lt;= 0 表示不重传，默认：5
+	 */
+	private Integer publishRetryCount;
+	/**
+	 * QoS1/2 消息重传间隔（秒），默认：10
+	 */
+	private Integer publishRetryIntervalSecs;
+	/**
 	 * mqtt 3.1 会校验此参数为 23，为了减少问题设置成了 64
 	 */
 	private int maxClientIdLength = MqttConstant.DEFAULT_MAX_CLIENT_ID_LENGTH;

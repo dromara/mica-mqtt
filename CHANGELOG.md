@@ -11,6 +11,8 @@
 - ✨ feat(broker): 新增 JSON / YAML 规则文件加载器，支持按文件修改时间热加载；规则存储新增变更监听接口，外部（配置中心等）改动存储后本地自动同步挂载与摘除，无需重启 broker。
 - ✨ feat(broker): `MqttAction` 按连接键复用 MQTT 客户端连接（默认由 `host:port + clientId + username` 组成，可用 `connectionName` 显式覆盖，避免同 host 不同账号串号），连接在 broker 关闭时统一释放；`store` 模板新增 `file` 存储后端与 `maxAge` 过期策略，`publish` 模板新增 `retainOriginal` 沿用原消息的 qos 与 retain 标记。
 - ✨ feat(broker): SPI 加载结果静态缓存，broker 多次构建不再重复扫描服务文件；新增告警通知器 SPI，告警中心自动注册用户提供的钉钉 / Slack / PagerDuty 等通道，用户实现一个工厂类即可对接。
+- ✨ feat(client、server): QoS1/2 消息的重传次数与重传间隔可配置（`publishRetryCount` / `publishRetryIntervalSecs`，默认 5 次 / 10 秒），此前固定写死为 5 次 / 10 秒，弱网下的重传窗口只有约 50 秒；Spring Boot 与 Solon 的服务端、客户端插件均已透传对应配置项。重传次数耗尽不代表消息被丢弃，消息仍保留在会话里，重连时补发。
+- ✨ feat(starter): Solon 服务端插件补齐持久会话与重传相关配置项（`enablePersistentSession` / `maxOfflineQueueSize` / `offlineMessageTtlSeconds` / `mqueueStoreQos0` / `sessionExpiryIntervalSeconds` / `v311IdleSessionTimeoutSeconds` / `maxInflightPerSession` / `publishRetryCount` / `publishRetryIntervalSecs`），此前只有 Spring Boot 插件支持这些配置。
 - 🐛 fix(broker): 集群模式下 `MqttClusterBrokerCreator#build()` 改为抛出 `IllegalStateException`。此前 `build()` 只装配集群装饰器、不建立集群连接，调用方若接着调 `MqttServer#start()`，节点会静默退化成单机——集群端口不监听、无节点发现、跨节点消息全部不投递且不报任何错。集群模式请统一改用 `start()`。
 - 🐛 fix(broker): 关闭 MQTT 服务端时同步停止集群管理器。此前关闭钩子没有停集群，集群端口不释放（同端口重启绑不上），心跳继续广播使对端无法判死本节点，集群里残留僵尸节点且其 client→node 映射仍被路由命中；现在停止时先广播 `NODE_LEAVE`，再释放集群端口。
 - 🐛 fix(broker): `MqttClusterBrokerCreator#build()` 与 `start()` 改为幂等，重复调用返回同一实例。此前重复 `build()` 会重复注册流水线处理器，导致上行报文被处理两遍、本地订阅者收两遍、规则引擎每条消息触发两遍。
@@ -28,12 +30,15 @@
 - 🐛 fix(broker): `webhook` 动作对 4xx 响应不再重试（请求本身不合法，重试只会持续打爆对端），可重试的失败之间加入退避。
 - 🐛 fix(broker): 存储层补上参数与数据校验：清理周期非法时在装配阶段就报错，不再拖到启动时才炸；retained 消息长度先校验再分配，损坏数据不再触发超大数组分配。
 - 🐛 fix(client): 修复握手超时用例的偶发失败。用例里的服务端在回完 CONNACK 后立即断开连接，与 `isConnected()` 的断言形成竞态，表现为 CI 上时红时绿；现在服务端回完 CONNACK 继续持有连接，断言不再依赖竞态。
+- 🐛 fix(client): 客户端断线重连后补发未确认的 QoS1/2 消息。此前已发出但未收到 PUBACK / PUBCOMP 的消息只留在客户端 session 里，重连时既不补发也不清理，等于静默丢失；现在重连后自动补发，已收到 PUBREC 的补发 PUBREL，其余补发置 DUP=1 的 PUBLISH 且 packetId 保持不变。
+- 🐛 fix(server): 消息被丢弃时输出 WARN 日志。此前订阅端离线且会话非持久时，离线消息被丢弃只留一条 debug 日志，离线队列与在途窗口溢出丢最旧时更是没有任何提示，问题排查无从下手；现在这三处都会打出带 clientId / topic 的 WARN 日志，并说明如何开启持久会话。
 - 🐛 fix(build): JDK 21 及以上显式开启注解处理。JDK 23 之后 javac 不再隐式执行 classpath 上的注解处理器，Lombok 与 mica-auto 静默失效，starter 模块编译时 getter、log、构造器全部报找不到符号；现在按 JDK 版本启用 `-proc:full`（JDK 8 不支持该参数，故不全局开启）。
 - ♻️ chore(broker): 补全 `module-info.java` —— 导出 `rule.ext.aviator` / `rule.ext.template` 两个包，声明 aviator 与 caffeine 依赖，snakeyaml 按可选依赖声明。
 - ♻️ chore(ci): CI 按 JDK 分支构建 —— Java 8 跳过需要 Java 17+ 的 example 模块，Java 21 编译全部模块（含 example），示例编译失败不再无人察觉；job 名正确显示 JDK 版本；新增集群集成测试步骤，`*IT` 类不再只靠本地手工执行。
 - ♻️ chore(deps): dependabot 与 renovate 不再排除 caffeine，该直接依赖恢复自动升级。
 - 🧪 test(broker): 新增 Broker 生命周期回归测试，覆盖集群模式入口约束、构建与启动幂等、关闭后集群端口释放；并修正规则引擎共享 sink 用例的断言方式，消除因跨规则执行顺序不确定导致的偶发失败。
 - 🧪 test(broker): 新增集群持久会话离线消息回归测试与规则模板注入安全测试，覆盖离线消息入队与回放、topic 内容不被求值、规则凭据不被表达式读取、替换值不被二次扫描。
+- 🧪 test(client): 新增客户端补发回归测试，用裸 socket 搭一个不回 PUBACK / PUBCOMP 的极简 broker，覆盖 QoS1 未确认消息重连后补发 PUBLISH（置 DUP=1、packetId 不变）与 QoS2 进入 PUBREL 阶段后重连补发 PUBREL 两条路径；同时补充重传策略与重传耗尽回调的单元测试。
 - 📝 docs(broker): 规则引擎设计稿补充「实现现状与偏差」章节，明确线程池执行模型、存储后端选择与 SPI 位置的调整；`mica-mqtt-broker/README.md` 补充规则引擎用法示例并修正为可直接编译的写法（端口配置、集群配置构造、集群模式入口），集群管理器方法清单按实际 API 重写，测试章节改为列出实际存在的测试类并标注三个 `*IT` 类需显式激活 Maven profile 才能执行。
 - 📝 docs(broker): 文档与实现现状对齐 —— `docs/todo/README.md` 收录规则引擎设计稿，补齐阅读顺序、问题索引与版本状态表；`docs/todo/mqtt-server-cluster-tasks.md` 的 21 个任务清单新增状态列，逐项标注完成 / 部分完成 / 未做。
 - 📝 docs: 服务端消息处理架构已改为消息管线，README、升级指南中失效的 `AbstractMqttMessageDispatcher`、`ClusterMessageDispatcher` 引用同步为双管线（`IMqttMessagePipeline` / `IMqttPublishPipeline`）与集群 `ClusterPublishHandler` 的实际用法，并补充 2.6.0 迁移章节。

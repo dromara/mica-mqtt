@@ -87,6 +87,8 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 				reSendSubscription(context);
 				// 4. 发送队列中待发送的消息
 				flushPendingPublishMessages(context);
+				// 5. 补发已发出但未确认的 QoS1/2 消息
+				reSendPendingPublish(context);
 				break;
 			case CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD:
 			case CONNECTION_REFUSED_IDENTIFIER_REJECTED:
@@ -208,6 +210,8 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 			// 如果是高版本的 qos
 			if (isHighLevelQoS) {
 				MqttPendingPublish pendingPublish = new MqttPendingPublish(message, qos);
+				pendingPublish.setRetryPolicy(
+					mqttClientCreator.getPublishRetryCount(), mqttClientCreator.getPublishRetryIntervalSecs());
 				int packetId = message.variableHeader().packetId();
 				clientSession.addPendingPublish(packetId, pendingPublish);
 				pendingPublish.startPublishRetransmissionTimer(taskService, context);
@@ -218,6 +222,55 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 				logger.debug("MQTT pending publish message sent, topic:{} result:{}", topicName, result);
 			}
 		}
+	}
+
+	/**
+	 * 补发已发出但未确认的 QoS1/2 消息。
+	 * <p>
+	 * 断线时已经发出、但还没收到 PUBACK/PUBCOMP 的消息，在旧连接消失后就没人再发了，
+	 * 直接丢弃会让调用方以为消息已经送达（spec 4.4 要求重新发送未确认的 PUBLISH）。
+	 * <ul>
+	 *     <li>已收到 PUBREC 的：处于 QoS2 的 PUBREL 阶段，补发 PUBREL；</li>
+	 *     <li>其余的：补发 PUBLISH 并置 DUP=1，packetId 保持不变。</li>
+	 * </ul>
+	 *
+	 * @param context ChannelContext
+	 */
+	private void reSendPendingPublish(ChannelContext context) {
+		List<MqttPendingPublish> pendingPublishes = clientSession.getPendingPublishes();
+		if (pendingPublishes.isEmpty()) {
+			return;
+		}
+		int count = 0;
+		for (MqttPendingPublish pendingPublish : pendingPublishes) {
+			MqttPublishMessage origin = pendingPublish.getMessage();
+			if (origin == null) {
+				continue;
+			}
+			MqttMessage pubRelMessage = pendingPublish.getPubRelMessage();
+			if (pubRelMessage != null) {
+				// 已进入 QoS2 的 PUBREL 阶段，补发 PUBREL
+				// （PUBREL 固定头的 DUP 位是保留位，编码层不会写出去，这里只与重传逻辑保持一致）
+				pubRelMessage.fixedHeader().setDup(true);
+				pendingPublish.startPubRelRetransmissionTimer(taskService, context);
+				Tio.send(context, pubRelMessage);
+			} else {
+				int packetId = origin.variableHeader().packetId();
+				MqttPublishMessage dupMessage = MqttPublishMessage.builder()
+					.topicName(origin.variableHeader().topicName())
+					.payload(origin.payload())
+					.qos(origin.fixedHeader().qosLevel())
+					.isDup(true)
+					.retained(false)
+					.messageId(packetId)
+					.properties(origin.variableHeader().properties())
+					.build();
+				pendingPublish.startPublishRetransmissionTimer(taskService, context);
+				Tio.send(context, dupMessage);
+			}
+			count++;
+		}
+		logger.info("MQTT re-sent {} pending publish messages after reconnect", count);
 	}
 
 	@Override
@@ -312,6 +365,8 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 					MqttFixedHeader fixedHeader = new MqttFixedHeader(MqttMessageType.PUBREC, false, MqttQoS.QOS0, false, 0);
 					MqttMessage pubRecMessage = new MqttMessage(fixedHeader, MqttMessageIdVariableHeader.from(packetId));
 					MqttPendingQos2Publish pendingQos2Publish = new MqttPendingQos2Publish(message, pubRecMessage);
+					pendingQos2Publish.setRetryPolicy(
+						mqttClientCreator.getPublishRetryCount(), mqttClientCreator.getPublishRetryIntervalSecs());
 					clientSession.addPendingQos2Publish(packetId, pendingQos2Publish);
 					pendingQos2Publish.startPubRecRetransmitTimer(taskService, context);
 					// 先启动重试再发布消息

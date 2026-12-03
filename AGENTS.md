@@ -185,6 +185,14 @@ Two modes for load balancing:
 
 **Note:** If publishing to `/topic/test` (leading slash), subscribe to `$share/group1//topic/test` (double slash).
 
+### QoS 1/2 Delivery Semantics
+
+- **Server → subscriber**: unacked QoS1/2 messages are retransmitted per `publishRetryCount` × `publishRetryIntervalSecs` (defaults 5 × 10s, configurable on `MqttServerCreator`). When the retry budget is exhausted the message is **not** dropped — it stays in the session and is replayed on reconnect (`MqttConnectHandler#resumeSession` resends in-flight messages with `DUP=1` and drains the offline queue).
+- **Publisher → server**: `DefaultMqttClientProcessor#reSendPendingPublish` replays unacked QoS1/2 messages after a reconnect — `PUBREL` when the PUBREC phase was reached, otherwise `PUBLISH` with `DUP=1`, keeping the original packet id.
+- **Persistent session**: a session is persistent only when `cleanStart=false` **and** the expiry interval is non-zero. For MQTT 3.1.1 the expiry comes from `v311IdleSessionTimeoutSeconds` (default 0 = not persistent), so a 3.1.1 client sending `cleanSession=false` still gets a non-persistent session unless that value is configured.
+- **Drop points that log a WARN**: offline message dropped for a non-persistent session, offline queue overflow (drops the oldest), in-flight window overflow (drops the oldest).
+- Retry policy lives in the library only as *configuration* — there is no library-imposed retry/back-pressure policy, the operator decides.
+
 ### Framework Integration Points
 
 **Spring Boot:**

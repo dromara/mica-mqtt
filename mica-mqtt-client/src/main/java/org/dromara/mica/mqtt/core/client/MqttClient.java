@@ -450,6 +450,8 @@ public final class MqttClient implements IMqttClient {
 		// 如果是高版本的 qos
 		if (isHighLevelQoS) {
 			MqttPendingPublish pendingPublish = new MqttPendingPublish(message, qos);
+			pendingPublish.setRetryPolicy(
+				config.getPublishRetryCount(), config.getPublishRetryIntervalSecs());
 			clientSession.addPendingPublish(messageId, pendingPublish);
 			pendingPublish.startPublishRetransmissionTimer(taskService, clientContext);
 		}

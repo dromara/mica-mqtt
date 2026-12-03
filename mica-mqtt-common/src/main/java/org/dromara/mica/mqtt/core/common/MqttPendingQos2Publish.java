@@ -27,20 +27,49 @@ public final class MqttPendingQos2Publish {
 		return incomingPublish;
 	}
 
+	/**
+	 * 设置重传策略，需在启动重传定时器之前调用。
+	 *
+	 * @param maxRetryCount     重传次数上限，<= 0 表示不重传
+	 * @param retryIntervalSecs 重传间隔（秒）
+	 */
+	public void setRetryPolicy(int maxRetryCount, int retryIntervalSecs) {
+		this.retryProcessor.setRetryPolicy(maxRetryCount, retryIntervalSecs);
+	}
+
 	public void startPubRecRetransmitTimer(TimerTaskService taskService, ChannelContext context) {
 		this.retryProcessor.setHandle((fixedHeader, originalMessage) -> {
 			boolean result = Tio.send(context, new MqttMessage(fixedHeader, originalMessage.variableHeader()));
 			if (context.isServer()) {
-				logger.info("retry send PubRec msg clientId:{} result:{}", context.getBsId(), result);
+				logger.info("retry send PubRec msg clientId:{} topic:{} result:{}",
+					context.getBsId(), topic(), result);
 			} else {
-				logger.info("retry send PubRec msg result:{}", result);
+				logger.info("retry send PubRec msg topic:{} result:{}", topic(), result);
 			}
+		});
+		this.retryProcessor.setExhaustedHandler(() -> {
+			logger.warn("PubRec retransmission exhausted, clientId:{} topic:{} packetId:{} maxRetryCount:{}",
+				context.getBsId(), topic(), packetId(), this.retryProcessor.getMaxRetryCount());
 		});
 		this.retryProcessor.start(taskService);
 	}
 
 	public void onPubRelReceived() {
 		this.retryProcessor.stop();
+	}
+
+	/**
+	 * 消息主题。
+	 */
+	private String topic() {
+		return this.incomingPublish.variableHeader().topicName();
+	}
+
+	/**
+	 * 消息包 id。
+	 */
+	private int packetId() {
+		return this.incomingPublish.variableHeader().packetId();
 	}
 
 	@Override

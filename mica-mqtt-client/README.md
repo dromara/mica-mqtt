@@ -56,6 +56,8 @@ MqttClient client = MqttClient.create()
     .connAckTimeout(10)             // 等待 MQTT CONNACK 的超时时间（秒），默认：10，小于等于 0 表示不等待
     .reconnect(true)                // 是否重连，默认：true
     .reInterval(5000)               // 重连重试时间，reconnect 为 true 时有效，t-io 默认为：5000
+    .publishRetryCount(5)           // QoS1/2 重传次数上限（首次发送之后最多再重传几次），<= 0 表示不重传，默认：5
+    .publishRetryIntervalSecs(10)   // QoS1/2 重传间隔（秒），默认：10
     .willMessage(builder -> {
         builder.topic("/test/offline").messageText("down");    // 遗嘱消息
     })
@@ -90,6 +92,16 @@ MqttClient client = MqttClient.create()
     // 停止
     client.stop();
 ```
+
+## QoS1/2 消息的补发与重传（2.7.0）
+
+- **断线重连会补发**：已发出但还没收到 PUBACK / PUBCOMP 的 QoS1/2 消息会留在客户端 session 里，
+  重连成功后自动补发 —— 已收到 PUBREC 的补发 `PUBREL`，其余补发置 `DUP=1` 的 `PUBLISH`，
+  packetId 保持不变。服务端据此去重，不会重复投递给业务。
+- **重传次数耗尽不等于丢消息**：重传按 `publishRetryCount` × `publishRetryIntervalSecs` 进行，
+  次数耗尽后消息仍留在 session 里，等下一次重连补发；日志里会有一条 WARN 说明哪条消息长时间没被确认。
+- **未连接时发布**：默认直接丢弃并打 WARN，需要保留的话开启 `pendingPublishQueueEnabled()`，
+  消息会进待发送队列，连接成功后补发。
 
 ## 在 Android 中使用
 

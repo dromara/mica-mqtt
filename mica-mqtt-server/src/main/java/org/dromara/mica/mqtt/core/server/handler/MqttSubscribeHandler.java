@@ -232,6 +232,8 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 				.build();
 			if (isHighLevelQoS) {
 				MqttPendingPublish pendingPublish = new MqttPendingPublish(publishMessage, mqttQoS);
+				pendingPublish.setRetryPolicy(
+					serverCreator.getPublishRetryCount(), serverCreator.getPublishRetryIntervalSecs());
 				if (!sessionManager.tryAddPendingPublish(clientId, messageId, pendingPublish)) {
 					sessionManager.addPendingPublishBacklog(clientId,
 						new PublishBacklogEntry(

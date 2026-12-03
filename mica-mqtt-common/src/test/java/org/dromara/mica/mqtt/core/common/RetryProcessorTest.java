@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 /**
@@ -98,6 +99,42 @@ class RetryProcessorTest {
 	@Test
 	void stopWithoutStartIsNoop() {
 		new RetryProcessor<MqttMessage>().stop();
+	}
+
+	@Test
+	void retryPolicyIsApplied() {
+		RetryProcessor<MqttMessage> processor = new RetryProcessor<>();
+		Assertions.assertEquals(RetryProcessor.DEFAULT_PUBLISH_RETRY_COUNT, processor.getMaxRetryCount(),
+			"默认重传次数应与常量一致");
+		Assertions.assertEquals(RetryProcessor.DEFAULT_PUBLISH_RETRY_INTERVAL_SECS, processor.getRetryIntervalSecs(),
+			"默认重传间隔应与常量一致");
+		processor.setRetryPolicy(9, 30);
+		Assertions.assertEquals(9, processor.getMaxRetryCount(), "重传次数应取配置值");
+		Assertions.assertEquals(30, processor.getRetryIntervalSecs(), "重传间隔应取配置值");
+	}
+
+	@Test
+	void exhaustedHandlerInvokedAfterMaxRetries() {
+		RetryProcessor<MqttMessage> processor = new RetryProcessor<>();
+		AtomicInteger retransmits = new AtomicInteger();
+		AtomicInteger exhausted = new AtomicInteger();
+		processor.setOriginalMessage(MqttMessage.PINGREQ);
+		processor.setHandle((fixedHeader, originalMessage) -> retransmits.incrementAndGet());
+		processor.setExhaustedHandler(exhausted::incrementAndGet);
+		// 重传间隔取 1 小时，保证测试期间定时器不会真的触发
+		processor.setRetryPolicy(2, 3600);
+		CapturingTimerTaskService taskService = new CapturingTimerTaskService();
+		processor.start(taskService);
+		try {
+			// 触发到超过重传次数上限
+			for (int i = 0; i < 3; i++) {
+				taskService.task.run();
+			}
+			Assertions.assertEquals(2, retransmits.get(), "重传次数应等于配置的上限");
+			Assertions.assertEquals(1, exhausted.get(), "重传次数耗尽后应回调一次");
+		} finally {
+			processor.stop();
+		}
 	}
 
 	/**

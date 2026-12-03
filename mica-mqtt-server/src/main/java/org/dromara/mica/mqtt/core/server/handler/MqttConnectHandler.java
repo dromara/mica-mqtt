@@ -584,6 +584,8 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 			MqttPendingPublish pendingPublish = null;
 			if (isHighQos) {
 				pendingPublish = new MqttPendingPublish(publishMessage, mqttQoS);
+				pendingPublish.setRetryPolicy(
+					serverCreator.getPublishRetryCount(), serverCreator.getPublishRetryIntervalSecs());
 				sessionManager.addPendingPublish(uniqueId, packetId, pendingPublish);
 				pendingPublish.startPublishRetransmissionTimer(taskService, context);
 			}

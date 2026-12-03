@@ -258,6 +258,8 @@ public final class MqttServer {
 		// 先启动高 qos 的重试
 		if (isHighLevelQoS) {
 			MqttPendingPublish pendingPublish = new MqttPendingPublish(message, qos);
+			pendingPublish.setRetryPolicy(
+				serverCreator.getPublishRetryCount(), serverCreator.getPublishRetryIntervalSecs());
 			if (!sessionManager.tryAddPendingPublish(clientId, messageId, pendingPublish)) {
 				PublishBacklogEntry entry = new PublishBacklogEntry(topic, newPayload, qos, subMqttQoS, retain, properties);
 				sessionManager.addPendingPublishBacklog(clientId, entry);
@@ -520,7 +522,8 @@ public final class MqttServer {
 				message.getTopic(), subscriberClientId, qosValue);
 			return true;
 		}
-		logger.debug("Mqtt Topic:{} subscriber clientId:{} offline and session not persistent, message dropped.",
+		logger.warn("Mqtt Topic:{} subscriber clientId:{} offline and session not persistent, message dropped. "
+				+ "如需离线消息，请让客户端设置 cleanSession=false（MQTT 3.1.1）或 sessionExpiryInterval>0（MQTT 5.0）。",
 			message.getTopic(), subscriberClientId);
 		return false;
 	}

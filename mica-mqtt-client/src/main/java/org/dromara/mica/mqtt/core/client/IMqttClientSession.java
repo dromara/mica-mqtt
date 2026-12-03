@@ -190,6 +190,16 @@ public interface IMqttClientSession {
 	MqttPendingPublish removePendingPublish(int messageId);
 
 	/**
+	 * 获取所有未确认的 QoS1/2 发布消息。
+	 * <p>
+	 * 断线重连时用于补发：已发出但未收到 PUBACK/PUBCOMP 的消息不能随旧连接一起消失，
+	 * 否则这些消息会永久丢失（spec 4.4 要求重新发送未确认的 PUBLISH）。
+	 *
+	 * @return 未确认的发布消息列表，不会为 null
+	 */
+	List<MqttPendingPublish> getPendingPublishes();
+
+	/**
 	 * 添加 qos2 过程消息
 	 *
 	 * @param messageId          messageId

@@ -192,6 +192,8 @@ public class MqttClientPluginImpl implements Plugin {
 			.disconnectBeforeStop(properties.isDisconnectBeforeStop())
 			.pendingPublishQueueEnabled(properties.isPendingPublishQueueEnabled())
 			.pendingPublishQueueSize(properties.getPendingPublishQueueSize())
+			.publishRetryCount(properties.getPublishRetryCount())
+			.publishRetryIntervalSecs(properties.getPublishRetryIntervalSecs())
 			.shutdownTimeoutSec(properties.getShutdownTimeoutSec());
 		Integer timeout = properties.getTimeout();
 		if (timeout != null && timeout > 0) {

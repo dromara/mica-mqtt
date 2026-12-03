@@ -187,6 +187,14 @@ public class DefaultMqttClientSession implements IMqttClientSession {
 	}
 
 	@Override
+	public List<MqttPendingPublish> getPendingPublishes() {
+		if (pendingPublishData.isEmpty()) {
+			return Collections.emptyList();
+		}
+		return new ArrayList<>(pendingPublishData.values());
+	}
+
+	@Override
 	public void addPendingQos2Publish(int messageId, MqttPendingQos2Publish pendingQos2Publish) {
 		pendingQos2PublishData.put(messageId, pendingQos2Publish);
 	}

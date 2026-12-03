@@ -30,6 +30,7 @@ import net.dreamlu.mica.net.utils.thread.pool.SynThreadPoolExecutor;
 import net.dreamlu.mica.net.utils.timer.DefaultTimerTaskService;
 import net.dreamlu.mica.net.utils.timer.TimerTaskService;
 import org.dromara.mica.mqtt.codec.MqttConstant;
+import org.dromara.mica.mqtt.core.common.RetryProcessor;
 import org.dromara.mica.mqtt.core.serializer.MqttJsonSerializer;
 import org.dromara.mica.mqtt.core.serializer.MqttSerializer;
 import org.dromara.mica.mqtt.core.server.auth.IMqttServerAuthHandler;
@@ -182,6 +183,16 @@ public class MqttServerCreator {
 	 * 每会话在途消息上限，&lt;= 0 表示不限制
 	 */
 	private int maxInflightPerSession = 1000;
+	/**
+	 * QoS1/2 消息重传次数上限（首次发送之后最多再重传几次），&lt;= 0 表示不重传，默认：5
+	 * <p>
+	 * 重传次数耗尽不代表消息被丢弃：在途消息仍保留在会话里，客户端重连时会补发。
+	 */
+	private int publishRetryCount = RetryProcessor.DEFAULT_PUBLISH_RETRY_COUNT;
+	/**
+	 * QoS1/2 消息重传间隔（秒），默认：10
+	 */
+	private int publishRetryIntervalSecs = RetryProcessor.DEFAULT_PUBLISH_RETRY_INTERVAL_SECS;
 	/**
 	 * session 监听
 	 */
@@ -506,6 +517,36 @@ public class MqttServerCreator {
 
 	public int getMaxInflightPerSession() {
 		return maxInflightPerSession;
+	}
+
+	public int getPublishRetryCount() {
+		return publishRetryCount;
+	}
+
+	public int getPublishRetryIntervalSecs() {
+		return publishRetryIntervalSecs;
+	}
+
+	/**
+	 * 设置 QoS1/2 消息重传次数上限。
+	 *
+	 * @param publishRetryCount 重传次数上限，&lt;= 0 表示不重传
+	 * @return this
+	 */
+	public MqttServerCreator publishRetryCount(int publishRetryCount) {
+		this.publishRetryCount = publishRetryCount;
+		return this;
+	}
+
+	/**
+	 * 设置 QoS1/2 消息重传间隔。
+	 *
+	 * @param publishRetryIntervalSecs 重传间隔（秒）
+	 * @return this
+	 */
+	public MqttServerCreator publishRetryIntervalSecs(int publishRetryIntervalSecs) {
+		this.publishRetryIntervalSecs = publishRetryIntervalSecs;
+		return this;
 	}
 
 	public IMqttSessionListener getSessionListener() {
