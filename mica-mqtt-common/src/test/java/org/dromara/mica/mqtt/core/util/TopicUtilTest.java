@@ -535,9 +535,9 @@ class TopicUtilTest {
 		Assertions.assertTrue(TopicUtil.match("/+/+/+", "/a/b/c"));
 		Assertions.assertFalse(TopicUtil.match("/+/+/+", "/a/b"));
 
-		// + 和 # 组合
+		// + 和 # 组合：MQTT 4.7.1 中 # 也匹配父层级（零个层级）
 		Assertions.assertTrue(TopicUtil.match("/+/#", "/test/data/more"));
-		Assertions.assertFalse(TopicUtil.match("/+/#", "/test"));
+		Assertions.assertTrue(TopicUtil.match("/+/#", "/test"));
 
 		// 长路径匹配
 		Assertions.assertTrue(TopicUtil.match("/a/b/c/d/e", "/a/b/c/d/e"));
@@ -625,6 +625,31 @@ class TopicUtilTest {
 		// 这个用例记录当前语义，使用方应通过 @TopicParam/参数名 显式声明避免漏写。
 		String result = TopicUtil.resolveTopic("/sys/${productKey}/thing/sub", new HashMap<String, Object>());
 		Assertions.assertEquals("/sys//thing/sub", result);
+	}
+
+	/**
+	 * 逐层级语义：# 匹配零个或多个层级，+ 匹配一个层级（层级内容允许为空）。
+	 * <p>
+	 * 这些用例在修复前均返回 false，会导致保留消息过滤（getRetainMessage）、
+	 * 集群路由（ClusterMqttSessionManager）等按 topicFilter 匹配的场景漏投递。
+	 * </p>
+	 */
+	@Test
+	void matchMustFollowMqttLevelSemantics() {
+		// + 匹配一个层级，空层级同样算一个层级
+		Assertions.assertTrue(TopicUtil.match("sport/+", "sport/"));
+		Assertions.assertTrue(TopicUtil.match("/iot/+/+", "/iot//"));
+		Assertions.assertTrue(TopicUtil.match("a/+/+", "a/a/"));
+		Assertions.assertTrue(TopicUtil.match("a/+//", "a///"));
+		// 层级数不同则不能匹配
+		Assertions.assertFalse(TopicUtil.match("sport/+", "sport"));
+		Assertions.assertFalse(TopicUtil.match("sport/+", "sport/a/b"));
+		Assertions.assertFalse(TopicUtil.match("a/+", "a/b/c"));
+		Assertions.assertFalse(TopicUtil.match("a/b", "a/"));
+		// # 匹配零个层级：a/+/# 中的 # 匹配 a/b 的最后一个层级
+		Assertions.assertTrue(TopicUtil.match("a/+/#", "a/b"));
+		Assertions.assertTrue(TopicUtil.match("a/+/#", "a/b/c"));
+		Assertions.assertTrue(TopicUtil.match("a/+/#", "a/"));
 	}
 
 }

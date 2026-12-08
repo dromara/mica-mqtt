@@ -580,25 +580,16 @@ public class TrieTopicManager {
 			return;
 		}
 		// # 匹配当前层级及后续所有层级，无需继续向下递归
-		Node nodeMore = node.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE);
-		if (nodeMore != null && nodeMore.subscriptions != null) {
-			for (Map.Entry<String, Byte> entry : nodeMore.subscriptions.entrySet()) {
-				SubscribeData data = SubscribeData.decode(entry.getValue());
-				subscribeMap.merge(entry.getKey(), data, TrieTopicManager::mergeSubscribeData);
-			}
-		}
+		mergeSubscriptions(node.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap);
 		int topicPartLen = topicParts.length - 1;
 		// + 匹配当前层级任意一个 part
 		Node nodeOne = node.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_ONE);
 		if (nodeOne != null) {
 			if (index == topicPartLen) {
 				// + 在 filter 末尾：匹配 topic 的最后一个 part
-				if (nodeOne.subscriptions != null) {
-					for (Map.Entry<String, Byte> entry : nodeOne.subscriptions.entrySet()) {
-						SubscribeData data = SubscribeData.decode(entry.getValue());
-						subscribeMap.merge(entry.getKey(), data, TrieTopicManager::mergeSubscribeData);
-					}
-				}
+				mergeSubscriptions(nodeOne, subscribeMap);
+				// 同时检查末尾 # 子节点，如 filter "a/+/#" 匹配 topic "a/b"（# 匹配零个层级）
+				mergeSubscriptions(nodeOne.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap);
 			} else {
 				// + 在中间：跳过当前 part，继续匹配下一层
 				searchSubscribeRecursively(nodeOne, subscribeMap, topicParts, index + 1);
@@ -609,23 +600,28 @@ public class TrieTopicManager {
 		if (nodePart != null) {
 			if (index == topicPartLen) {
 				// 精确 part 匹配到 topic 末尾，收集该节点上的订阅
-				if (nodePart.subscriptions != null) {
-					for (Map.Entry<String, Byte> entry : nodePart.subscriptions.entrySet()) {
-						SubscribeData data = SubscribeData.decode(entry.getValue());
-						subscribeMap.merge(entry.getKey(), data, TrieTopicManager::mergeSubscribeData);
-					}
-				}
+				mergeSubscriptions(nodePart, subscribeMap);
 				// 同时检查末尾 # 子节点，如 filter "a/b/#" 匹配 topic "a/b"
-				Node nodePartMore = nodePart.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE);
-				if (nodePartMore != null && nodePartMore.subscriptions != null) {
-					for (Map.Entry<String, Byte> entry : nodePartMore.subscriptions.entrySet()) {
-						SubscribeData data = SubscribeData.decode(entry.getValue());
-						subscribeMap.merge(entry.getKey(), data, TrieTopicManager::mergeSubscribeData);
-					}
-				}
+				mergeSubscriptions(nodePart.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap);
 			} else {
 				searchSubscribeRecursively(nodePart, subscribeMap, topicParts, index + 1);
 			}
+		}
+	}
+
+	/**
+	 * 合并节点上的订阅到结果集
+	 *
+	 * @param node         前缀树节点，可以为 null
+	 * @param subscribeMap 待合并的结果集
+	 */
+	private static void mergeSubscriptions(Node node, Map<String, SubscribeData> subscribeMap) {
+		if (node == null || node.subscriptions == null) {
+			return;
+		}
+		for (Map.Entry<String, Byte> entry : node.subscriptions.entrySet()) {
+			SubscribeData data = SubscribeData.decode(entry.getValue());
+			subscribeMap.merge(entry.getKey(), data, TrieTopicManager::mergeSubscribeData);
 		}
 	}
 
