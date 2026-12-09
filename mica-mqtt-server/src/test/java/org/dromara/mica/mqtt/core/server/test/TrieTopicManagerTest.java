@@ -287,4 +287,17 @@ class TrieTopicManagerTest {
 		Assertions.assertTrue(subscriptions.isEmpty());
 	}
 
+	/**
+	 * 多级通配符 # 匹配零个层级：{@code a/+/#} 需要匹配 {@code a/b}。
+	 */
+	@Test
+	void testMultiLevelWildcardMatchesZeroLevel() {
+		Assertions.assertTrue(match("a/+/#", "a/b"));
+		Assertions.assertTrue(match("a/+/#", "a/b/c"));
+		Assertions.assertTrue(match("/+/#", "/test"));
+		Assertions.assertTrue(match("+/#", "a"));
+		// 层级数依然要对得上
+		Assertions.assertFalse(match("a/+/#", "a"));
+	}
+
 }
