@@ -300,4 +300,51 @@ class TrieTopicManagerTest {
 		Assertions.assertFalse(match("a/+/#", "a"));
 	}
 
+	@Test
+	void mergeRetainHandlingTakesStricterTier() {
+		// 同一 client 多条订阅命中同一 topic 时，retainHandling 应取更严格档位，与合并顺序无关
+		for (int order = 0; order < 2; order++) {
+			TrieTopicManager mgr = new TrieTopicManager();
+			String strictFilter = order == 0 ? "a/#" : "a/+";
+			String looseFilter = order == 0 ? "a/+" : "a/#";
+			mgr.addSubscribe(new TopicFilter(strictFilter), "c1", 1, false, false, 2);
+			mgr.addSubscribe(new TopicFilter(looseFilter), "c1", 1, false, false, 0);
+			List<Subscribe> subs = mgr.searchSubscribe("a/b");
+			Assertions.assertEquals(1, subs.size());
+			Assertions.assertEquals(2, subs.get(0).getRetainHandling(), "order=" + order);
+		}
+	}
+
+	@Test
+	void subscriptionIdReturnedOnSubscribeSearch() {
+		// 精确订阅：searchSubscribe 应回带 subscriptionId
+		TrieTopicManager exact = new TrieTopicManager();
+		exact.addSubscribe(new TopicFilter("a/b"), "c1", 1, false, false, 0, 77);
+		List<Subscribe> exactSubs = exact.searchSubscribe("a/b");
+		Assertions.assertEquals(1, exactSubs.size());
+		Assertions.assertEquals(77, exactSubs.get(0).getSubscriptionId());
+
+		// 通配订阅与共享订阅同样回带
+		TrieTopicManager wild = new TrieTopicManager();
+		wild.addSubscribe(new TopicFilter("a/+"), "c1", 1, false, false, 0, 88);
+		wild.addSubscribe(new TopicFilter("$share/g/a/+"), "c2", 1, false, false, 0, 99);
+		List<Subscribe> wildSubs = wild.searchSubscribe("a/b");
+		Assertions.assertEquals(2, wildSubs.size());
+		for (Subscribe sub : wildSubs) {
+			int expected = "c1".equals(sub.getClientId()) ? 88 : 99;
+			Assertions.assertEquals(expected, sub.getSubscriptionId(), "clientId=" + sub.getClientId());
+		}
+		Assertions.assertEquals(88, wild.getSubscriptions("c1").get(0).getSubscriptionId());
+	}
+
+	@Test
+	void clearRemovesSubscriptionIds() {
+		TrieTopicManager mgr = new TrieTopicManager();
+		mgr.addSubscribe(new TopicFilter("a/+"), "c1", 1, false, false, 0, 99);
+		Assertions.assertEquals(99, mgr.getSubscriptionId("a/+", "c1"));
+		mgr.clear();
+		Assertions.assertEquals(0, mgr.getSubscriptionId("a/+", "c1"));
+		Assertions.assertTrue(mgr.searchSubscribe("a/b").isEmpty());
+	}
+
 }

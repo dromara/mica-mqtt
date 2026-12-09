@@ -27,6 +27,9 @@
 - 🐛 fix(broker): `store` 模板指定的存储类型未注册时，回退到内存实现会打印告警，不再静默地把数据写进内存。
 - 🐛 fix(broker): `webhook` 动作对 4xx 响应不再重试（请求本身不合法，重试只会持续打爆对端），可重试的失败之间加入退避。
 - 🐛 fix(broker): 存储层补上参数与数据校验：清理周期非法时在装配阶段就报错，不再拖到启动时才炸；retained 消息长度先校验再分配，损坏数据不再触发超大数组分配。
+- 🐛 fix(server): 修复规则树漏配 `+` 后接 `#` 的 topicFilter（如 `a/+/#`、`+/#`）——此前以 `+` 结尾的层级不再收集其 `#` 子节点，`#` 匹配零个层级时规则静默不触发；现在规则树的判定与订阅树、`TopicUtil.match` 一致。
+- 🐛 fix(server): 修复 MQTT 5.0 Subscription Identifier 回带——此前 `searchSubscribe` 只返回享元订阅数据、丢失命中的 topicFilter，导致 PUBLISH 的 `SUBSCRIPTION_IDENTIFIER` 属性始终不回带；现在精确、通配与共享订阅均回填订阅时写入的 id，`clear()` 也同步清理该映射。
+- 🐛 fix(server): 修复多条订阅命中同一客户端时的 `retainHandling` 合并——此前只取先合并那条的值，结果随订阅顺序变化；现在恒取各条中更严格的档位，与单条 filter 重复订阅的语义一致。
 - 🐛 fix(client): 修复握手超时用例的偶发失败。用例里的服务端在回完 CONNACK 后立即断开连接，与 `isConnected()` 的断言形成竞态，表现为 CI 上时红时绿；现在服务端回完 CONNACK 继续持有连接，断言不再依赖竞态。
 - 🐛 fix(build): JDK 21 及以上显式开启注解处理。JDK 23 之后 javac 不再隐式执行 classpath 上的注解处理器，Lombok 与 mica-auto 静默失效，starter 模块编译时 getter、log、构造器全部报找不到符号；现在按 JDK 版本启用 `-proc:full`（JDK 8 不支持该参数，故不全局开启）。
 - ♻️ chore(broker): 补全 `module-info.java` —— 导出 `rule.ext.aviator` / `rule.ext.template` 两个包，声明 aviator 与 caffeine 依赖，snakeyaml 按可选依赖声明。

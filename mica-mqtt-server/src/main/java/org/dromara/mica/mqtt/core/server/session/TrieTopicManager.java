@@ -436,7 +436,7 @@ public class TrieTopicManager {
 	 * @param clientId clientId
 	 * @return 订阅集合
 	 */
-	private static List<Subscribe> getSubscriptions(Node node, String prefix, String clientId) {
+	private List<Subscribe> getSubscriptions(Node node, String prefix, String clientId) {
 		List<Subscribe> subscribeList = new ArrayList<>();
 		for (Map.Entry<String, Node> entry : node.children.entrySet()) {
 			String childPart = entry.getKey();
@@ -453,14 +453,14 @@ public class TrieTopicManager {
 	 * @param child    child
 	 * @param clientId clientId
 	 */
-	private static void getSubscribeRecursively(List<Subscribe> subscribeList, Node child, String childPart, String clientId) {
+	private void getSubscribeRecursively(List<Subscribe> subscribeList, Node child, String childPart, String clientId) {
 		if (child.subscriptions != null) {
 			Byte encoded = child.subscriptions.get(clientId);
 			if (encoded != null) {
 				SubscribeData data = SubscribeData.decode(encoded);
 				// childPart 为递归拼接的 topicFilter，存储时未冗余保存完整字符串
 				subscribeList.add(new Subscribe(childPart, clientId, data.qos, data.noLocal,
-					data.retainAsPublished, data.retainHandling));
+					data.retainAsPublished, data.retainHandling, getSubscriptionId(childPart, clientId)));
 			}
 		}
 		assert child.children != null;
@@ -541,8 +541,25 @@ public class TrieTopicManager {
 			}
 		}
 		List<Subscribe> subscribeList = new ArrayList<>();
-		subscribeMap.forEach((clientId, data) -> subscribeList.add(new Subscribe(clientId, data.qos, data.noLocal,
-			data.retainAsPublished, data.retainHandling)));
+		// subscriptionId 是 MQTT 5.0 特性：无 id 的常规路径零开销。
+		// 搜索结果只保留享元 SubscribeData，丢失了命中的 topicFilter，
+		// 这里按 clientId 取其全量订阅，筛出真正匹配当前 topic 的那条来回填 id。
+		boolean withSubscriptionId = !subscriptionIds.isEmpty();
+		for (Map.Entry<String, SubscribeData> entry : subscribeMap.entrySet()) {
+			String clientId = entry.getKey();
+			SubscribeData data = entry.getValue();
+			int subscriptionId = 0;
+			if (withSubscriptionId) {
+				for (Subscribe owned : getSubscriptions(clientId)) {
+					if (owned.getSubscriptionId() > 0 && new TopicFilter(owned.getTopicFilter()).match(topicName)) {
+						subscriptionId = owned.getSubscriptionId();
+						break;
+					}
+				}
+			}
+			subscribeList.add(new Subscribe(clientId, data.qos, data.noLocal,
+				data.retainAsPublished, data.retainHandling, subscriptionId));
+		}
 		subscribeMap.clear();
 		return subscribeList;
 	}
@@ -572,7 +589,9 @@ public class TrieTopicManager {
 		// 任一匹配订阅允许本地消息时就必须投递；任一要求 RAP 时保留原 RETAIN 标志。
 		boolean mergedNoLocal = old.noLocal && val.noLocal;
 		boolean mergedRetainAsPublished = old.retainAsPublished || val.retainAsPublished;
-		return SubscribeData.of(maxQos, mergedNoLocal, mergedRetainAsPublished, old.retainHandling);
+		// retainHandling 取更严格的档位，与 putSubscription 的合并语义保持一致，避免结果依赖合并顺序
+		byte maxRetainHandling = old.retainHandling > val.retainHandling ? old.retainHandling : val.retainHandling;
+		return SubscribeData.of(maxQos, mergedNoLocal, mergedRetainAsPublished, maxRetainHandling);
 	}
 
 	private static void searchSubscribeRecursively(Node node, Map<String, SubscribeData> subscribeMap, String[] topicParts, int index) {
@@ -633,6 +652,7 @@ public class TrieTopicManager {
 		wildcardRoot.children.clear();
 		queue.children.clear();
 		share.clear();
+		subscriptionIds.clear();
 	}
 
 	@Override
