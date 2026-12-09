@@ -20,6 +20,9 @@ out/
 *.iml
 *.ipr
 
+### OPEN IDEA ###
+.openidea
+
 ### NetBeans ###
 nbproject/private/
 build/
