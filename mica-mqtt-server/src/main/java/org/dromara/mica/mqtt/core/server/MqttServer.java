@@ -46,7 +46,6 @@ import org.dromara.mica.mqtt.codec.properties.MqttProperty;
 import org.dromara.mica.mqtt.codec.properties.MqttPropertyType;
 import org.dromara.mica.mqtt.core.common.MqttPendingPublish;
 import org.dromara.mica.mqtt.core.common.TopicFilter;
-import org.dromara.mica.mqtt.core.common.TopicFilter;
 import org.dromara.mica.mqtt.core.serializer.MqttSerializer;
 import org.dromara.mica.mqtt.core.server.enums.MessageType;
 import org.dromara.mica.mqtt.core.server.listener.MqttProtocolListeners;
@@ -54,6 +53,7 @@ import org.dromara.mica.mqtt.core.server.model.ClientInfo;
 import org.dromara.mica.mqtt.core.server.model.Message;
 import org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry;
 import org.dromara.mica.mqtt.core.server.model.Subscribe;
+import org.dromara.mica.mqtt.core.server.pipeline.PublishContext;
 import org.dromara.mica.mqtt.core.server.session.IMqttSessionManager;
 import org.dromara.mica.mqtt.core.server.store.IMqttMessageStore;
 import org.dromara.mica.mqtt.core.util.TopicUtil;
@@ -541,26 +541,29 @@ public final class MqttServer {
 			topic = retainPair.getValue();
 			this.saveRetainMessage(topic, timeOut, qos, payload, properties);
 		}
-		// 查找订阅该 topic 的客户端
-		List<Subscribe> subscribeList = sessionManager.searchSubscribe(topic);
-		if (subscribeList.isEmpty()) {
-			logger.debug("Mqtt Topic:{} publishAll but subscribe client list is empty.", topic);
-			return false;
-		}
-		for (Subscribe subscribe : subscribeList) {
-			String clientId = subscribe.getClientId();
-			ChannelContext context = Tio.getByBsId(getServerConfig(), clientId);
-			if (context == null || context.isClosed()) {
-				logger.warn("Mqtt Topic:{} publish to clientId:{} channel is null may be disconnected.", topic, clientId);
-				continue;
-			}
-			// MQTT 5.0 Subscription Identifier（spec 3.3.2.3.5 / 3.8.4）：
-			// 当本次订阅携带了 subscriptionId（> 0）时，需要在 PUBLISH 的 properties 中回带该 id。
-			// 注意：每个 clientId 可能匹配多条订阅（多个 topic filter），仅当当前匹配的 subscribe
-			// 有 subscriptionId 时才回带；多条订阅同时命中时取第一条有 id 的即可。
-			MqttProperties effectiveProperties = resolveSubscriptionProperties(context, properties, subscribe.getSubscriptionId());
-			publish(context, clientId, topic, payload, qos, subscribe.getMqttQoS(), false, effectiveProperties);
-		}
+		// 构造发布上下文并交给发布管线：集群模式下 ClusterPublishHandler 会据此做
+		// 跨节点选路（普通订阅转发到属主节点、共享组按策略选一个），本地订阅由
+		// SubscriptionForwardHandler 投递。单机模式下管线行为与原来的直接发送一致。
+		byte[] payloadBytes = payload instanceof byte[]
+			? (byte[]) payload : mqttSerializer.serialize(payload);
+		MqttPublishMessage publishMessage = MqttPublishMessage.builder()
+			.topicName(topic)
+			.qos(qos)
+			.payload(payloadBytes)
+			.properties(properties)
+			.build();
+		PublishContext publishContext = PublishContext.builder()
+			.publishMessage(publishMessage)
+			.serverInitiated(true)
+			.topic(topic)
+			.qos(qos)
+			.retain(false) // retain 已在入口存过，管线不再重复
+			.payload(payloadBytes)
+			.properties(properties)
+			.nodeName(serverCreator.getNodeName())
+			.timestamp(System.currentTimeMillis())
+			.build();
+		serverCreator.getPublishPipeline().handle(publishContext);
 		return true;
 	}
 
@@ -1175,6 +1178,26 @@ public final class MqttServer {
 			messageStore.clean();
 		} catch (Throwable e) {
 			logger.error("MqttServer stop message store clean error.", e);
+		}
+		// 取消本实例的调度任务：停止后会话过期/遗嘱延迟任务不得再触发。
+		try {
+			serverCreator.getSessionExpireScheduler().clear();
+		} catch (Throwable e) {
+			logger.error("MqttServer stop session expire scheduler error.", e);
+		}
+		try {
+			serverCreator.getWillDelayScheduler().clear();
+		} catch (Throwable e) {
+			logger.error("MqttServer stop will delay scheduler error.", e);
+		}
+		// 自建的时间轮在最后一个使用者退出后关闭；外部传入的共享实例不归本服务端管理。
+		// 会话过期与遗嘱延迟任务都挂在这个时间轮上，必须在监听器与线程池退出后再停。
+		if (serverCreator.isTaskServiceOwned() && serverCreator.getTaskService() != null) {
+			try {
+				serverCreator.getTaskService().stop();
+			} catch (Throwable e) {
+				logger.error("MqttServer stop task service error.", e);
+			}
 		}
 		return result;
 	}

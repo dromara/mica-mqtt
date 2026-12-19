@@ -23,6 +23,7 @@ import org.dromara.mica.mqtt.broker.rule.matcher.MatcherRegistry;
 import org.dromara.mica.mqtt.broker.rule.matcher.RuleMatcher;
 import org.dromara.mica.mqtt.broker.rule.matcher.RuleMatcherFactory;
 import org.dromara.mica.mqtt.broker.rule.action.ActionFactory;
+import org.dromara.mica.mqtt.broker.rule.action.ActionRef;
 import org.dromara.mica.mqtt.broker.rule.action.ActionRegistry;
 import org.dromara.mica.mqtt.broker.rule.store.RuleEvent;
 import org.dromara.mica.mqtt.broker.rule.store.RuleStore;
@@ -32,7 +33,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.UnaryOperator;
@@ -53,6 +57,16 @@ public class RuleManager {
 	private final List<RuleEventListener> listeners = new CopyOnWriteArrayList<>();
 	private RuleStore ruleStore;
 	private final AtomicBoolean started = new AtomicBoolean();
+	/**
+	 * 已经完成 loadAll + setListener 的加载器（按实例身份比较）。
+	 * <p>
+	 * {@code start()} 是幂等的，启动后再 {@code addLoader} 若只追加列表，
+	 * 加载与监听次数都是 0。这里按加载器维度记录安装状态：
+	 * 启动后新增的加载器立即安装一次，已安装的不会因重复 add 而重复监听。
+	 * </p>
+	 */
+	private final Set<RuleLoader> installedLoaders =
+		Collections.newSetFromMap(new IdentityHashMap<>());
 
 	/**
 	 * 标记「本次写入由本管理器发起」，避免 store 监听器重复派发事件。
@@ -123,7 +137,14 @@ public class RuleManager {
 	 * @param loader 加载器
 	 */
 	public void addLoader(RuleLoader loader) {
+		if (loader == null || this.loaders.contains(loader)) {
+			return;
+		}
 		this.loaders.add(loader);
+		if (started.get()) {
+			// 已启动：立即安装这个新加载器，避免 start 幂等开关把它挡在门外。
+			installLoader(loader);
+		}
 	}
 
 	/**
@@ -169,9 +190,33 @@ public class RuleManager {
 		if (next == null) {
 			throw new IllegalArgumentException("Updater returned null for rule " + id);
 		}
+		// 先按新配置物化 matcher 与 action：安装失败时直接抛出，
+		// 不写存储、不派发 UPDATED 事件，旧规则与旧监听保持不变（失败回滚）。
+		validateRuleInstallable(next);
 		saveToStore(next);
 		fireEvent(RuleEvent.updated(next, prev.getId()));
 		return next;
+	}
+
+	/**
+	 * 校验规则能否挂载：按新配置解析 matcher 与全部 action。
+	 * <p>
+	 * 未注册的 action 类型或缺失的必填参数会在此抛出，调用方据此在写入前终止更新，
+	 * 避免"存储已改成新版本、监听仍指向旧版本或干脆被摘掉"的不一致状态。
+	 * </p>
+	 *
+	 * @param rule 待挂载规则
+	 */
+	private void validateRuleInstallable(Rule rule) {
+		if (rule.getMatcherType() != null && !rule.getMatcherType().isEmpty()) {
+			if (matcherRegistry.get(rule.getMatcherType(), rule.getMatcherProps()) == null) {
+				throw new IllegalStateException("No RuleMatcher for type: " + rule.getMatcherType());
+			}
+		}
+		for (ActionRef ref : rule.getActions()) {
+			// materialize 会对未注册的 type / 工厂创建失败抛异常
+			actionRegistry.materialize(ref);
+		}
 	}
 
 	/**
@@ -282,36 +327,50 @@ public class RuleManager {
 				}
 			});
 		}
-		// 执行 loader
+		// 执行 loader（按实例去重，重复 add 不会重复加载/监听）
 		for (RuleLoader loader : loaders) {
-			try {
-				List<Rule> rules = loader.loadAll();
-				for (Rule r : rules) {
-					if (ruleStore != null) {
-						saveToStore(r);
-					}
-					fireEvent(RuleEvent.added(r));
-				}
-				loader.setListener(new RuleChangeListener() {
-					@Override
-					public void onSaved(Rule rule) {
-						if (ruleStore != null) {
-							saveToStore(rule);
-						}
-						fireEvent(RuleEvent.added(rule));
-					}
+			installLoader(loader);
+		}
+	}
 
-					@Override
-					public void onDeleted(String ruleId) {
-						if (ruleStore != null) {
-							deleteFromStore(ruleId);
-						}
-						fireEvent(RuleEvent.removed(ruleId));
-					}
-				});
-			} catch (Exception e) {
-				logger.error("Failed to load rules from {}", loader.getSource(), e);
+	/**
+	 * 安装单个加载器：loadAll + 注册热加载监听，整个过程每实例只执行一次。
+	 *
+	 * @param loader 加载器
+	 */
+	private void installLoader(RuleLoader loader) {
+		if (loader == null || !installedLoaders.add(loader)) {
+			return;
+	}
+		try {
+			List<Rule> rules = loader.loadAll();
+			for (Rule r : rules) {
+				if (ruleStore != null) {
+					saveToStore(r);
+				}
+				fireEvent(RuleEvent.added(r));
 			}
+			loader.setListener(new RuleChangeListener() {
+				@Override
+				public void onSaved(Rule rule) {
+					if (ruleStore != null) {
+						saveToStore(rule);
+					}
+					fireEvent(RuleEvent.added(rule));
+				}
+
+				@Override
+				public void onDeleted(String ruleId) {
+					if (ruleStore != null) {
+						deleteFromStore(ruleId);
+					}
+					fireEvent(RuleEvent.removed(ruleId));
+				}
+			});
+		} catch (Exception e) {
+			// 加载失败时回滚标记，允许后续重试（例如文件暂时不可读）
+			installedLoaders.remove(loader);
+			logger.error("Failed to load rules from {}", loader.getSource(), e);
 		}
 	}
 
@@ -336,8 +395,9 @@ public class RuleManager {
 				logger.warn("Failed to stop rule loader: {}", loader.getSource(), e);
 			}
 		}
-		// 清空加载器引用，便于 GC
+		// 清空加载器引用与安装状态，重启后可以重新加载
 		loaders.clear();
+		installedLoaders.clear();
 	}
 
 	private void fireEvent(RuleEvent event) {

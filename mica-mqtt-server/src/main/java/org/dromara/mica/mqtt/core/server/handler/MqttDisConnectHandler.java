@@ -71,9 +71,11 @@ public class MqttDisConnectHandler extends AbstractMqttMessageHandler {
 		} else {
 			logger.warn("DisConnect - clientId:{} contextId:{} reasonCode:0x{}", clientId, context.getId(), Integer.toHexString(reasonCode & 0xFF));
 		}
-		// MQTT 5.0 Will Delay Interval 取消（spec 3.1.3.5.3）：
-		// 正常断开（DISCONNECT reason code = 0）时，will 消息不应发送，需取消任何已调度的延迟任务。
-		if (reasonCode == MqttDisconnectReasonCode.NORMAL.value()) {
+		// MQTT 5.0 Will Delay Interval（spec 3.1.3.5.3 / 3.14）：
+		// 只有 NORMAL(0x00) 是"正常断开、不发遗嘱"；0x04 (Disconnect with Will Message)
+		// 明确要求发送遗嘱，其它错误原因码属于非正常断开，同样要发遗嘱。
+		boolean normalDisconnect = reasonCode == MqttDisconnectReasonCode.NORMAL.value();
+		if (normalDisconnect) {
 			willDelayScheduler.cancel(clientId);
 			// spec 3.1.3: 正常 DISCONNECT 后遗嘱消息不应再发送，必须清理，
 			// 否则残留的 will 会在后续异常断开时被错发给订阅者。
@@ -89,7 +91,9 @@ public class MqttDisConnectHandler extends AbstractMqttMessageHandler {
 		// 注意：本 handler 仅处理 DISCONNECT 报文级别的断开；底层 channel 异常断开由 MqttServerAioListener.onBeforeClose 处理。
 		// 实际场景中两种断开都会调用 sessionManager.remove(...) 或等待 SessionExpireScheduler 触发清理。
 		scheduleSessionExpiryOnNormalDisconnect(clientId);
-		context.setBizStatus(true);
+		// bizStatus = true 表示"已正常处理，关闭时不要再走遗嘱流程"。
+		// 只有 0x00 才置 true；0x04 与其它原因码保持 false，让 onBeforeClose 进入遗嘱发送分支。
+		context.setBizStatus(normalDisconnect);
 		Tio.remove(context, "Mqtt DisConnect");
 	}
 

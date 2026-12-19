@@ -163,6 +163,14 @@ mvn clean deploy -P release
 - **无参 `MqttClient#reconnect()` 用 `lastContext`**：`getContext()` 只返回仍活跃的通道，主动断开后为 null；`MqttClientAioListener#onAfterConnected` 记录最近上下文供重连复用。
 - **主题空层级表示为空串**：`TopicUtil.getTopicParts` 保留首尾与连续分隔符产生的空层级，`TrieTopicManager` 过滤器重建统一用 `+ "/"` 连接，不用 `"/"` 作标记。
 
+### 发布与资源生命周期
+
+- **服务端 `publishAll` 走发布管线**：`MqttServer#publishAll` 构造 `PublishContext(serverInitiated=true)` 交给 `publishPipeline`，`ClusterPublishHandler` 据此做跨节点选路。管线中的 retain 存储与消息监听器对 serverInitiated 跳过；`SubscriptionForwardHandler` 在没有 channel context 时用 serverConfig 兜底。远端转发来的消息走 `deliverLocal`，不再重复选路。
+- **遗嘱断开语义**：只有 DISCONNECT `0x00` 取消并清理遗嘱（`bizStatus=true`）；`0x04`（Disconnect with Will Message）与其它错误原因码保持 `bizStatus=false`，由 `onBeforeClose` 发送遗嘱。被顶替连接（`KICK_EACH_OTHER`）不发遗嘱。
+- **Keep Alive 按连接写原始时长**：`MqttConnectHandler` 对任何正的协商值（含 Server Keep Alive 覆盖）都 `context.setHeartbeatTimeout`，不能因等于全局默认值而跳过。
+- **停止时释放自建资源**：`MqttServer#stop` 先取消会话过期/遗嘱延迟任务，再关闭自建的 `TimerTaskService`（外部传入的共享实例不关）；`MqttProtocolListeners#start` 多协议中途失败逆序停止已启动实例。`TioServerConfig` 用 Creator 的 tioExecutor/groupExecutor 构造，不用默认自建池。
+- **规则失败不破坏旧状态**：`RuleManager#updateRule` 写入前先物化 matcher/action，失败即抛错且不改存储、不派发事件；`RuleEngine` 物化失败时保留旧监听。规则加载器按实例记录安装状态，启动后 addLoader 立即安装一次。动作池饱和用 `AbortPolicy` 显式拒绝，不在提交线程执行。
+
 ### Design Patterns
 
 1. **Builder Pattern**: `MqttClient.create()`, `MqttServer.create()`, `MqttPublishMessage.builder()`

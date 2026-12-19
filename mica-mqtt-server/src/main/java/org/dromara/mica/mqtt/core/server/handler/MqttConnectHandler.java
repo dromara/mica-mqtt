@@ -190,8 +190,12 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 			// Server Keep Alive 是服务端在 CONNACK 下发的覆盖值，客户端 CONNECT 中不会携带该属性。
 			serverKeepAliveSeconds = configuredKeepAlive;
 		}
+		// 正的协商值一律按连接写入原始时长（spec 3.1.2.10）：
+		// 不能因为恰好等于全局默认值（如 120 秒）就跳过覆盖 —— 那样会走全局
+		// heartbeatTimeout × 系数的判断，在本应是 120 秒时提前断开。
+		// 底层 mica-net 仍按其既有系数换算，全局配置的语义保持独立。
 		long keepAliveTimeout = keepAliveSeconds * KEEP_ALIVE_UNIT;
-		if (keepAliveSeconds > 0 && heartbeatTimeout != keepAliveTimeout) {
+		if (keepAliveSeconds > 0) {
 			context.setHeartbeatTimeout(keepAliveTimeout);
 		}
 		// mqtt 5.0 Server Keep Alive：当服务端实际接管心跳时，覆盖 heartbeatTimeout

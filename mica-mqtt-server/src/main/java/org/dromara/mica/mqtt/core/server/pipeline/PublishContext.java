@@ -99,6 +99,14 @@ public class PublishContext implements Serializable {
 	 * 0 表示常驻保留。
 	 */
 	private final int retainTtlSeconds;
+	/**
+	 * 是否由服务端 API（publishAll / HTTP / 规则动作）发起的发布。
+	 * <p>
+	 * 服务端发起时没有订阅者 channel context，管线处理器据此走 serverConfig 兜底，
+	 * 并跳过只对客户端 PUBLISH 有意义的事件监听与 retain 二次存储。
+	 * </p>
+	 */
+	private boolean serverInitiated;
 
 	public PublishContext(MqttPublishMessage publishMessage,
 						  ChannelContext context,
@@ -151,6 +159,7 @@ public class PublishContext implements Serializable {
 		this.timestamp = timestamp;
 		this.publishReceivedAt = publishReceivedAt;
 		this.retainTtlSeconds = retainTtlSeconds;
+		this.serverInitiated = false;
 	}
 
 	public static Builder builder() {
@@ -225,6 +234,15 @@ public class PublishContext implements Serializable {
 	}
 
 	/**
+	 * 是否由服务端 API 发起的发布（无订阅者 channel context）。
+	 *
+	 * @return 是否服务端发起
+	 */
+	public boolean isServerInitiated() {
+		return serverInitiated;
+	}
+
+	/**
 	 * Builder
 	 */
 	public static class Builder {
@@ -244,6 +262,12 @@ public class PublishContext implements Serializable {
 		private long timestamp;
 		private Long publishReceivedAt;
 		private int retainTtlSeconds;
+		private boolean serverInitiated;
+
+		public Builder serverInitiated(boolean serverInitiated) {
+			this.serverInitiated = serverInitiated;
+			return this;
+		}
 
 		public Builder publishMessage(MqttPublishMessage publishMessage) {
 			this.publishMessage = publishMessage;
@@ -325,12 +349,16 @@ public class PublishContext implements Serializable {
 			return this;
 		}
 
-		public PublishContext build() {
-			return new PublishContext(
+			public PublishContext build() {
+			PublishContext ctx = new PublishContext(
 				publishMessage, context, clientId, username, topic, qos, dup, retain,
 				payload, messageId, properties, peerHost, nodeName, timestamp, publishReceivedAt,
 				retainTtlSeconds
 			);
+			if (serverInitiated) {
+				ctx.serverInitiated = true;
+			}
+			return ctx;
 		}
 	}
 }

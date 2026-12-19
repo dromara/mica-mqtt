@@ -59,6 +59,17 @@
 - 🐛 fix(client): 补订阅确认前允许取消订阅。此前重连补订阅把只读列表交给待确认状态，取消调用 `removeIf` 抛 `UnsupportedOperationException`；现在待确认记录持有可更新副本并标记取消，保留原请求顺序以对齐 SUBACK 原因码，已取消项不会被迟到 SUBACK 复活。
 - 🐛 fix(broker): 集群会话装饰器转发有状态操作。此前积压增取、计数、清理、在途枚举与 QoS2 阶段读写走接口默认空操作，调用方以为已接纳而实际队列为空；现在显式委托这些操作，接纳失败返回真实结果。
 - 🐛 fix(broker): 默认消息存储也接入集群复制。此前集群只包装已存在的消息存储，默认的内存实现到服务端构建时才创建，默认组的保留消息与遗嘱只留在本节点；现在统一在创建器入口取得并包装同一份存储，单机行为不变。
+- 🐛 fix(broker): 服务端 `publishAll` 进入发布管线，普通订阅与共享订阅都走集群选路。此前 `publishAll` 只查本地普通订阅，客户端在其它节点订阅或加入共享组时服务端发布无人收到；现在服务端发起的发布带来源标记进入管线，由集群选路转发，本地订阅仍按原语义投递，retain 与消息监听器不重复触发。
+- 🐛 fix(broker): 节点重新发现后补拉订阅路由。此前只要历史收到过一次全量状态，节点离场再重新发现就会跳过同步，该节点的订阅路由无法恢复、跨节点消息漏投；现在按节点与本次重新加入判断是否需要同步，合并并发拉取，收到成功结果后结束该轮且不清除其它节点状态。
+- 🐛 fix(broker): 设备迁移时被顶替的旧连接不再发布遗嘱，避免新连接在线时误报设备下线。
+- 🐛 fix(broker): 规则加载器在引擎启动后也能真正加载并监听。此前 `start()` 幂等开关挡住启动后追加的加载器，loadAll 与 setListener 次数都是 0；现在按加载器实例记录安装状态，启动后新增的加载器立即安装一次，重复 add 与重复 start 都不重复监听，加载失败可重试。创建器新增启动前配置入口 `addRuleLoader`。
+- 🐛 fix(broker): 规则动作池饱和时显式拒绝并在失败指标中上报规则 ID，不再用 CallerRunsPolicy 在提交线程（t-io IO 线程）执行慢动作导致超时看门狗来不及介入。
+- 🐛 fix(broker): 规则更新失败时保留上一版可运行规则。此前先保存新版本、引擎先摘旧监听再物化动作，安装失败被当成通知异常吞掉，更新仍返回成功但实际命中数由 1 变 0；现在写入前先按新配置物化 matcher 与 action，失败即抛错且不改存储、不派发事件，引擎侧物化失败也保留旧监听。
+- 🐛 fix(server): DISCONNECT 原因码 0x04（Disconnect with Will Message）现在进入遗嘱流程。此前只有 0x00 之外的断开都被标为正常退出，关闭监听因而跳过遗嘱，零延迟场景下订阅端收不到遗嘱；现在仅 0x00 取消并清理遗嘱，其余原因码保持非正常断开标记。
+- 🐛 fix(server): Keep Alive 与全局周期相等时仍按连接计算。此前协商值恰好等于全局默认值（120 秒）会跳过单连接覆盖而走全局系数判断，可能提前断开；现在正的协商值（含服务端 Server Keep Alive 覆盖）一律按连接写入原始时长，全局配置语义不变。
+- 🐛 fix(server): 停止服务端时释放自建资源。会话过期与遗嘱延迟任务先取消，自建的时间轮在最后一个使用者退出后关闭（外部传入的共享实例不关）；多协议启动中途失败时逆序停止已启动的监听器并释放资源，避免端口仍可连上的半启动状态。
+- 🐛 fix(server): t-io 配置改用 Creator 持有的线程池。此前 `TioServerConfig` 用默认构造自建池，Creator 的 tioExecutor/groupExecutor 闲置且无人关闭，停止后残留线程；现在把配置的池传给真正的使用方。
+- 📝 docs: 升级指南补充认证处理器 `IMqttServerAuthHandler#authenticate` 返回类型由 `boolean` 改为 `MqttConnectReasonCode` 的二进制不兼容说明与重编译要求。
 - 🐛 fix(build): JDK 21 及以上显式开启注解处理。JDK 23 之后 javac 不再隐式执行 classpath 上的注解处理器，Lombok 与 mica-auto 静默失效，starter 模块编译时 getter、log、构造器全部报找不到符号；现在按 JDK 版本启用 `-proc:full`（JDK 8 不支持该参数，故不全局开启）。
 - ♻️ chore(broker): 补全 `module-info.java` —— 导出 `rule.ext.aviator` / `rule.ext.template` 两个包，声明 aviator 与 caffeine 依赖，snakeyaml 按可选依赖声明。
 - ♻️ chore(ci): CI 按 JDK 分支构建 —— Java 8 跳过需要 Java 17+ 的 example 模块，Java 21 编译全部模块（含 example），示例编译失败不再无人察觉；job 名正确显示 JDK 版本；新增集群集成测试步骤，`*IT` 类不再只靠本地手工执行。
@@ -67,6 +78,7 @@
 - 🧪 test(broker): 新增集群持久会话离线消息回归测试与规则模板注入安全测试，覆盖离线消息入队与回放、topic 内容不被求值、规则凭据不被表达式读取、替换值不被二次扫描。
 - 🧪 test(server、broker): 新增会话保留期限（MQTT 3.1.1 持久会话、MQTT 5.0 缺省与显式时长）、发布鉴权（被拒绝的 QoS 2 不得投递）、H2 在途消息按 clientId 精确匹配、以及过期任务真正到期的回归用例。
 - 🧪 test(client): 新增客户端协议回归测试，覆盖 PUBREC 成功/失败原因码、CONNACK 接收上限、会话恢复续传、主动断开后无参重连、补订阅确认前取消订阅；新增 SUBACK 按版本编码、主题层级、保留消息选项、MQTT5 不重发等回归用例，并更新相关既有测试的期望。
+- 🧪 test(broker): 新增规则加载器时机与动作池饱和回归测试，覆盖启动前后 addLoader 各安装一次、重复 add/start 不重复监听、饱和时第三项被拒绝且不在提交线程执行；并补充规则更新为未注册动作时失败回滚、旧规则与事件保持不变的用例。
 - 📝 docs(broker): 规则引擎设计稿补充「实现现状与偏差」章节，明确线程池执行模型、存储后端选择与 SPI 位置的调整；`mica-mqtt-broker/README.md` 补充规则引擎用法示例并修正为可直接编译的写法（端口配置、集群配置构造、集群模式入口），集群管理器方法清单按实际 API 重写，测试章节改为列出实际存在的测试类并标注三个 `*IT` 类需显式激活 Maven profile 才能执行。
 - 📝 docs(broker): 文档与实现现状对齐 —— `docs/todo/README.md` 收录规则引擎设计稿，补齐阅读顺序、问题索引与版本状态表；`docs/todo/mqtt-server-cluster-tasks.md` 的 21 个任务清单新增状态列，逐项标注完成 / 部分完成 / 未做。
 - 📝 docs: 服务端消息处理架构已改为消息管线，README、升级指南中失效的 `AbstractMqttMessageDispatcher`、`ClusterMessageDispatcher` 引用同步为双管线（`IMqttMessagePipeline` / `IMqttPublishPipeline`）与集群 `ClusterPublishHandler` 的实际用法，并补充 2.6.0 迁移章节。

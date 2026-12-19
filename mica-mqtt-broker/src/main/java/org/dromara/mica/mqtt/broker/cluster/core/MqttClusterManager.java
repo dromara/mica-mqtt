@@ -105,6 +105,16 @@ public class MqttClusterManager {
 	private final AtomicLong retainQuerySequence = new AtomicLong();
 	private final AtomicInteger stateSyncResponses = new AtomicInteger();
 	/**
+	 * 仍需要向其拉取全量状态的节点（按节点、按本轮判断）。
+	 * <p>
+	 * 早期用全局 {@code stateSyncResponses > 0} 判断，节点离场后重新发现时
+	 * 会因为历史已收到过响应而跳过拉取，导致该节点的订阅路由无法恢复。
+	 * 这里改为：新发现/重新发现的节点加入；任一次成功响应清空整轮（状态快照是全量的）；
+	 * 拉取发送失败时保留该节点，下次探测成功再拉。
+	 * </p>
+	 */
+	private final Set<String> stateSyncPendingNodes = ConcurrentHashMap.newKeySet();
+	/**
 	 * 集群是否已停止：保证 {@link #stopCluster()} 幂等，避免重复关闭与递归。
 	 */
 	private final AtomicBoolean stopped = new AtomicBoolean(false);
@@ -366,6 +376,9 @@ public class MqttClusterManager {
 				StateSyncResponseMessage ssm = (StateSyncResponseMessage) clusterMsg;
 				sessionManager.syncFullState(ssm.getClientNodeMap(), ssm.getSubscriptionMap());
 				stateSyncResponses.incrementAndGet();
+				// 收到全量快照即结束本轮：V1 全量复制下任一响应都携带完整状态。
+				// 不按来源节点逐一清除，避免并发多次拉取相互覆盖。
+				stateSyncPendingNodes.clear();
 				logger.info("State sync completed, received {} client mappings", ssm.getClientNodeMap());
 				break;
 			}
@@ -761,25 +774,35 @@ public class MqttClusterManager {
 	 * </p>
 	 */
 	private void pullStateFromNewNode(String nodeId) {
-		if (cluster == null || stateSyncResponses.get() > 0) {
+		if (cluster == null) {
 			return;
 		}
 		long startedAt = clusterStartedAtMillis;
-		if (startedAt > 0L && System.currentTimeMillis() - startedAt < STATE_SYNC_PULL_GRACE_MS) {
+	boolean startupGrace = startedAt > 0L
+			&& System.currentTimeMillis() - startedAt < STATE_SYNC_PULL_GRACE_MS;
+		// 启动宽限期内且已有响应时不再重复拉取；但节点离场后重新发现时，
+		// 即使历史收过响应也必须再拉一次，否则该节点的订阅路由永远不会恢复。
+		if (startupGrace && stateSyncResponses.get() > 0) {
+			return;
+		}
+		if (!stateSyncPendingNodes.add(nodeId)) {
+			// 本轮已在该节点的拉取队列中，合并并发的重复触发
 			return;
 		}
 		if (sendToNode(nodeId, new StateSyncRequestMessage())) {
 			return;
 		}
-		// Roll back so the next successful probe re-triggers the pull once a
-		// channel to this node becomes available.
-		knownRemoteNodes.remove(nodeId);
+		// 发送失败：清掉待拉取标记，下次探测到加入时会重新触发；
+	// 但保留 knownRemoteNodes，避免本节点误以为它从未加入。
+		stateSyncPendingNodes.remove(nodeId);
 	}
 
 	private void handleNodeDeparture(String nodeId) {
 		if (knownRemoteNodes.remove(nodeId)) {
 			metrics.nodeDeparturesInc();
 		}
+		// 离场后重新发现要当作新一轮：清掉该节点的待拉取标记。
+		stateSyncPendingNodes.remove(nodeId);
 		lastNodeSeen.remove(nodeId);
 		List<String> departedClients = new ArrayList<>();
 		if (sessionManager != null) {
@@ -967,6 +990,7 @@ public class MqttClusterManager {
 		lastNodeSeen.clear();
 		pendingRetainQueries.clear();
 		stateSyncResponses.set(0);
+		stateSyncPendingNodes.clear();
 		clusterStartedAtMillis = 0L;
 		if (cluster != null) {
 			// 集群连接还在，先通知对端本节点即将下线

@@ -42,7 +42,8 @@ public class RetainMessageHandler implements MqttPublishPipelineHandler {
 
 	@Override
 	public boolean handle(PublishContext context) {
-		if (!context.isRetain()) {
+		// 服务端 API 发起的发布已经在处理入口存过 retain，这里不再重复存储。
+		if (context.isServerInitiated() || !context.isRetain()) {
 			return true;
 		}
 		String topicName = context.getTopic();

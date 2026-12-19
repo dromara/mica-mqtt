@@ -253,6 +253,11 @@ public class MqttServerCreator {
 	 */
 	private TimerTaskService taskService;
 	/**
+	 * taskService 是否由本服务端创建：自建实例在 stop 时关闭，
+	 * 外部传入的共享时间轮由调用方管理，单个服务端不能关闭它。
+	 */
+	private boolean taskServiceOwned = true;
+	/**
 	 * json 处理器
 	 */
 	private JsonAdapter jsonAdapter;
@@ -701,7 +706,17 @@ public class MqttServerCreator {
 
 	public MqttServerCreator taskService(TimerTaskService taskService) {
 		this.taskService = taskService;
+		this.taskServiceOwned = false; // 外部实例不归本服务端关闭
 		return this;
+	}
+
+	/**
+	 * taskService 是否由本服务端创建并持有（自建实例才由 stop 负责关闭）。
+	 *
+	 * @return 是否自建
+	 */
+	public boolean isTaskServiceOwned() {
+		return taskServiceOwned;
 	}
 
 	public JsonAdapter getJsonAdapter() {
@@ -902,8 +917,10 @@ public class MqttServerCreator {
 		TioServerHandler handler = new MqttServerAioHandler(this, serverProcessor);
 		// 2. t-io 监听
 		TioServerListener listener = new MqttServerAioListener(this);
-		// 3. t-io 配置
-		TioServerConfig tioConfig = new TioServerConfig(this.name, handler, listener);
+		// 3. t-io 配置：把 Creator 持有的线程池传给真正的使用方，
+		// 否则 TioServerConfig 会自建默认池，而 Creator 的池闲置且无人关闭。
+		TioServerConfig tioConfig = new TioServerConfig(this.name, handler, listener,
+			this.tioExecutor, this.groupExecutor);
 		tioConfig.setUseQueueDecode(this.useQueueDecode);
 		tioConfig.setUseQueueSend(this.useQueueSend);
 		tioConfig.setTaskService(this.taskService);

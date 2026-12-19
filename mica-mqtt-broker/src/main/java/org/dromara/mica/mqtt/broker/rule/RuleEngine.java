@@ -159,15 +159,23 @@ public class RuleEngine {
 			case ADDED:
 			case UPDATED: {
 				Rule rule = evt.getRule();
-				// 先摘掉旧的挂载，再挂新的；旧的 action 在下面按引用并集统一回收
+				// 先物化新规则需要的 matcher/action，成功后才切换监听。
+				// 若物化失败（如外部 store 更新了未注册动作），保留旧监听不动，
+				// 避免规则从"命中一次"变成"命中零次"且无法自愈。
+				RuleMatcher matcher;
+				List<Action> actions;
+				try {
+					matcher = matcherRegistry.get(rule.getMatcherType(), rule.getMatcherProps());
+					actions = materializeActions(rule);
+				} catch (RuntimeException e) {
+					logger.error("rule {} install failed, keeping previous listener", rule.getId(), e);
+					return;
+				}
+				// 摘掉旧的挂载；旧的 action 在下面按引用并集统一回收
 				RuleFunctionListener prev = listenerMap.remove(rule.getId());
 				if (prev != null) {
 					functionManager.unregister(prev.getRule().getTopicFilter(), prev);
 				}
-				// 预物化 matcher 与 action：热路径不再做 registry 查找与工厂调用，
-				// 配置错误（缺 url/topic 等）也会在挂载期暴露而不是首条消息
-				RuleMatcher matcher = matcherRegistry.get(rule.getMatcherType(), rule.getMatcherProps());
-				List<Action> actions = materializeActions(rule);
 				RuleFunctionListener fn = new RuleFunctionListener(rule, matcher, actions, metrics);
 				listenerMap.put(rule.getId(), fn);
 				functionManager.register(rule.getTopicFilter(), fn);
@@ -260,7 +268,17 @@ public class RuleEngine {
 			AtomicReference<String> currentAction = new AtomicReference<>(null);
 			// 取消标志：看门狗超时后置位，链内据此跳过剩余 action
 			AtomicBoolean cancelled = new AtomicBoolean(false);
-			Future<?> future = actionExecutor.submit(() -> executeRule(ctx, currentAction, cancelled));
+			Future<?> future;
+			try {
+				future = actionExecutor.submit(() -> executeRule(ctx, currentAction, cancelled));
+			} catch (java.util.concurrent.RejectedExecutionException e) {
+				// 动作池饱和：显式拒绝，在 IO 线程上只记录失败，不执行动作。
+				// 绝不退回提交线程执行，否则慢后端会堵住 IO 线程且超时看门狗来不及介入。
+				metrics.recordFailure(rule.getId(), "-", 0L);
+				logger.error("rule {} rejected: action pool saturated (core/max/queue full), message dropped",
+					rule.getId());
+				return;
+			}
 			scheduleTimeout(ctx, currentAction, cancelled, future);
 		}
 

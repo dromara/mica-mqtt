@@ -2,6 +2,30 @@
 
 **mica-mqtt** 尽量减少对 api 的改动已保证老版本的平滑升级，但是有些大版本不得不改动。希望此文档对大家有所帮助。
 
+## 迁移到 mica-mqtt 2.7.0
+
+### 认证处理器返回类型变更（不兼容）
+
+`IMqttServerAuthHandler#authenticate` 的返回类型由 `boolean` 改为 `MqttConnectReasonCode`，以便拒绝连接时向客户端返回具体原因码（spec 3.2.2.2）。
+
+**这是二进制不兼容变更**：旧版实现的字节码方法描述符以 `)Z` 结尾，换成新依赖后直接运行会抛 `NoSuchMethodError`。升级时必须**重新编译所有实现与调用方**，不能只替换 jar。
+
+迁移示例：
+
+```java
+// 老用法（2.7.0 起不再编译）
+authHandler((context, uniqueId, clientId, username, password) ->
+    check(username, password));   // 返回 boolean
+
+// 新用法：明确返回接受/拒绝原因码
+authHandler((context, uniqueId, clientId, username, password) ->
+    check(username, password)
+        ? MqttConnectReasonCode.CONNECTION_ACCEPTED
+        : MqttConnectReasonCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
+```
+
+返回 `null` 会按 `CONNECTION_REFUSED_NOT_AUTHORIZED` 处理；认证方法抛异常由框架兜底为同一拒绝原因码。所有内置 starter 与示例已统一迁移，第三方插件需在升级时一并重新编译。
+
 ## 迁移到 mica-mqtt 2.6.2
 
 注意：2.6.2 升级 mica-net 到 2.0.1，将所有 `org.tio.*` 包迁移到 `net.dreamlu.mica.net.*`，避免跟原版 `t-io` 包冲突。

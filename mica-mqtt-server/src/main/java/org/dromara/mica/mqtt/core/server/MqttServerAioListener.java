@@ -100,7 +100,7 @@ public class MqttServerAioListener extends DefaultTioServerListener {
 		// 4. 对于异常断开连接，处理遗嘱消息
 		// MQTT 5.0 Will Delay Interval（spec 3.1.3.5）：客户端声明了延迟时，
 		// 延迟从网络连接关闭时开始计时，取"延迟到期"与"会话结束"中较早者。
-		if (isNotNormalDisconnect) {
+		if (isNotNormalDisconnect && context.getCloseCode() != ChannelContext.CloseCode.KICK_EACH_OTHER) {
 			publishWillMessage(clientId, context.getId());
 		}
 		// 5. 会话处理
