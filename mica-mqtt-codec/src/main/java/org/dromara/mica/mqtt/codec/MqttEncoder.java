@@ -19,6 +19,7 @@ package org.dromara.mica.mqtt.codec;
 import net.dreamlu.mica.net.core.ChannelContext;
 import net.dreamlu.mica.net.utils.buffer.ByteBufferUtil;
 import net.dreamlu.mica.net.utils.hutool.FastByteBuffer;
+import org.dromara.mica.mqtt.codec.codes.MqttSubAckReasonCode;
 import org.dromara.mica.mqtt.codec.exception.EncoderException;
 import org.dromara.mica.mqtt.codec.exception.MqttIdentifierRejectedException;
 import org.dromara.mica.mqtt.codec.message.*;
@@ -288,6 +289,10 @@ public final class MqttEncoder {
 
 	private static ByteBuffer encodeSubAckMessage(ChannelContext ctx, MqttSubAckMessage message) {
 		MqttVersion mqttVersion = MqttCodecUtil.getMqttVersion(ctx);
+		return encodeSubAckMessage(mqttVersion, message);
+	}
+
+	static ByteBuffer encodeSubAckMessage(MqttVersion mqttVersion, MqttSubAckMessage message) {
 		byte[] propertiesBytes = encodePropertiesIfNeeded(mqttVersion,
 			message.variableHeader().properties());
 		int variableHeaderBufferSize = 2 + propertiesBytes.length;
@@ -300,9 +305,26 @@ public final class MqttEncoder {
 		buf.putShort((short) message.variableHeader().messageId());
 		buf.put(propertiesBytes);
 		for (Short code : message.payload().reasonCodes()) {
-			buf.put(code.byteValue());
+			// MQTT 3.1.1 的 SUBACK 只允许 0x00/0x01/0x02/0x80 四个值，
+			// MQTT 5.0 的细分失败码（0x87/0x8F/0x9E/0xA1/0xA2 等）在 3.x 下必须统一映射为 0x80。
+			buf.put(limitSubAckReasonCode(code, mqttVersion));
 		}
 		return buf;
+	}
+
+	/**
+	 * 按协议版本收敛 SUBACK 原因码。
+	 *
+	 * @param code        原始原因码字节值
+	 * @param mqttVersion 协议版本
+	 * @return 编码用的原因码字节值
+	 */
+	private static byte limitSubAckReasonCode(short code, MqttVersion mqttVersion) {
+		MqttSubAckReasonCode reasonCode = MqttSubAckReasonCode.fromValue((byte) code);
+		if (reasonCode == null) {
+			return MqttSubAckReasonCode.UNSPECIFIED_ERROR.value();
+		}
+		return reasonCode.limitForMqttVersion(mqttVersion).value();
 	}
 
 	private static ByteBuffer encodeUnSubAckMessage(ChannelContext ctx, MqttUnSubAckMessage message) {

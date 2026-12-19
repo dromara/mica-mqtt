@@ -16,14 +16,12 @@
 
 package org.dromara.mica.mqtt.core.server.pipeline.handler;
 
-import net.dreamlu.mica.net.utils.mica.IntPair;
 import org.dromara.mica.mqtt.codec.MqttQoS;
 import org.dromara.mica.mqtt.core.server.enums.MessageType;
 import org.dromara.mica.mqtt.core.server.model.Message;
 import org.dromara.mica.mqtt.core.server.pipeline.MqttPublishPipelineHandler;
 import org.dromara.mica.mqtt.core.server.pipeline.PublishContext;
 import org.dromara.mica.mqtt.core.server.store.IMqttMessageStore;
-import org.dromara.mica.mqtt.core.util.TopicUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,13 +46,14 @@ public class RetainMessageHandler implements MqttPublishPipelineHandler {
 			return true;
 		}
 		String topicName = context.getTopic();
-		IntPair<String> retainPair = TopicUtil.retainTopicName(topicName);
-		int timeOut = retainPair.getKey();
+		// 保留时长由发布入口解析一次后随上下文下发（$retain/${ttl}/topic）：
+		// 这里再解析真实主题只会得到 0 秒，会把短保留消息当成常驻消息。
+		int timeOut = context.getRetainTtlSeconds();
 		if (timeOut < 0) {
 			logger.error("MqttPublishMessage topic {} 不符合 $retain/${ttl}/topic 规则.", topicName);
 			return false;
 		}
-		String actualTopic = retainPair.getValue();
+		String actualTopic = topicName;
 		MqttQoS mqttQoS = context.getQos();
 		byte[] payload = context.getPayload();
 		// qos == 0 or payload is none,then clear previous retain message

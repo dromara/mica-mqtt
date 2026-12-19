@@ -20,11 +20,15 @@ import net.dreamlu.mica.net.core.ChannelContext;
 import net.dreamlu.mica.net.core.Tio;
 import net.dreamlu.mica.net.utils.hutool.StrUtil;
 import net.dreamlu.mica.net.utils.timer.TimerTaskService;
+import org.dromara.mica.mqtt.codec.MqttCodecUtil;
 import org.dromara.mica.mqtt.codec.MqttMessageType;
 import org.dromara.mica.mqtt.codec.codes.MqttDisconnectReasonCode;
 import org.dromara.mica.mqtt.codec.message.MqttMessage;
 import org.dromara.mica.mqtt.codec.message.header.MqttReasonCodeAndPropertiesVariableHeader;
+import org.dromara.mica.mqtt.codec.properties.MqttPropertyType;
 import org.dromara.mica.mqtt.core.server.MqttServerCreator;
+import org.dromara.mica.mqtt.core.server.session.IMqttSessionManager;
+import org.dromara.mica.mqtt.core.server.session.MqttSessionState;
 import org.dromara.mica.mqtt.core.server.session.SessionExpireScheduler;
 import org.dromara.mica.mqtt.core.server.store.IMqttMessageStore;
 import org.dromara.mica.mqtt.core.server.will.WillDelayScheduler;
@@ -77,6 +81,8 @@ public class MqttDisConnectHandler extends AbstractMqttMessageHandler {
 				messageStore.clearWillMessage(clientId);
 			}
 		}
+		// MQTT 5.0：客户端可以在 DISCONNECT 中更新 Session Expiry Interval（spec 3.14.2.2）
+		applyDisconnectSessionExpiry(context, clientId, message);
 		// PR9（P2.8）：正常断开且未声明 Clean Start、且 Session Expiry Interval > 0 时
 		// 调度会话过期任务；否则立即清理（保持 MQTT 3.x 与 MQTT 5 cleanStart=true 的"立即清理"语义）。
 		// DISCONNECT 一定走正常路径（由 MqttDisConnectHandler 兜底），业务方主动关闭的断开也会经过这里。
@@ -88,20 +94,75 @@ public class MqttDisConnectHandler extends AbstractMqttMessageHandler {
 	}
 
 	/**
+	 * 应用 DISCONNECT 中的 Session Expiry Interval（spec 3.14.2.2）。
+	 * <p>
+	 * - 缺省时沿用 CONNECT 中的值；
+	 * - CONNECT 中为 0 时，DISCONNECT 再声明非零值属于协议错误，这里忽略；
+	 * - 其余情况以 DISCONNECT 中的值为准（0 表示断开后会话立即结束）。
+	 *
+	 * @param context  连接上下文
+	 * @param clientId 客户端 ID
+	 * @param message  DISCONNECT 报文
+	 */
+	private void applyDisconnectSessionExpiry(ChannelContext context, String clientId, MqttMessage message) {
+		try {
+			if (!MqttCodecUtil.isMqtt5(context)) {
+				return;
+			}
+			Object variableHeader = message.variableHeader();
+			if (!(variableHeader instanceof MqttReasonCodeAndPropertiesVariableHeader)) {
+				return;
+			}
+			Integer declared = ((MqttReasonCodeAndPropertiesVariableHeader) variableHeader).properties()
+				.<Integer>getPropertyValue(MqttPropertyType.SESSION_EXPIRY_INTERVAL);
+			if (declared == null) {
+				return;
+			}
+			long value = Integer.toUnsignedLong(declared);
+			IMqttSessionManager sessionManager = serverCreator.getSessionManager();
+			if (!sessionManager.isPersistentSession(clientId)) {
+				// CONNECT 中 Session Expiry Interval 为 0：会话在连接关闭时即结束，
+				// DISCONNECT 再声明非零值属于协议错误（spec 3.14.2.2），忽略即可
+				if (value != 0L) {
+					logger.warn("Disconnect session expiry ignored - clientId:{} connect expiry was 0, disconnect expiry:{}",
+						clientId, value);
+				}
+				return;
+			}
+			// 0 与 0xFFFFFFFF 都表示"不自动过期"，由 persistent 区分"永久保留"与"断开即删除"
+			int normalisedExpiry = (value <= 0L || value >= MqttSessionState.NEVER_EXPIRE_SECONDS)
+				? 0
+				: (int) value;
+			sessionManager.bindSession(clientId, context.getId(), sessionManager.isCleanStart(clientId),
+				value > 0L, normalisedExpiry);
+			if (logger.isDebugEnabled()) {
+				logger.debug("Disconnect session expiry applied - clientId:{} expirySeconds:{}", clientId, normalisedExpiry);
+			}
+		} catch (Throwable throwable) {
+			logger.error("Mqtt server clientId:{} apply disconnect session expiry error.", clientId, throwable);
+		}
+	}
+
+	/**
 	 * PR9：正常 DISCONNECT 时根据 session state 决定是立即清理还是调度过期。
 	 */
 	private void scheduleSessionExpiryOnNormalDisconnect(String clientId) {
-		// spec 3.2.2.4 DISCONNECT 中的 Session Expiry Interval（MQTT 5）允许客户端更新会话；
-		// PR9 简化：从 sessionManager 读取 CONNECT 时记录的 Session Expiry Interval。
-		int expirySeconds = serverCreator.getSessionManager().getSessionExpiryInterval(clientId);
-		boolean cleanStart = serverCreator.getSessionManager().isCleanStart(clientId);
-		if (cleanStart || expirySeconds <= 0) {
-			// cleanStart=true 或 expiry=0：立即清理。
+		IMqttSessionManager sessionManager = serverCreator.getSessionManager();
+		// 会话是否保留由持久标志决定（MQTT 3.1.1：Clean Session = false；
+		// MQTT 5.0：Session Expiry Interval > 0），不能再用"过期时长 > 0"反推，
+		// 否则永久会话（时长归一化为 0）断开即被误删。
+		if (!sessionManager.isPersistentSession(clientId)) {
+			// 非持久会话：立即清理。
 			// 底层 Tio.remove 会触发 MqttServerAioListener.onBeforeClose 的清理路径。
 			return;
 		}
+		int expirySeconds = sessionManager.getSessionExpiryInterval(clientId);
+		if (expirySeconds <= 0) {
+			// 永久会话：不调度过期任务
+			return;
+		}
 		// 调度过期任务。sessionExpireScheduler 内部已做旧任务取消与并发安全。
-		serverCreator.getSessionManager().markSessionExpiry(clientId);
+		sessionManager.markSessionExpiry(clientId);
 		sessionExpireScheduler.scheduleExpire(clientId, expirySeconds);
 		if (logger.isDebugEnabled()) {
 			logger.debug("Session Expire scheduled - clientId:{} seconds:{}", clientId, expirySeconds);

@@ -94,6 +94,13 @@ public class TrieTopicManager {
 		 * 子节点，key 即为该层 topic 片段（与原 part 字段相同信息）
 		 */
 		private final Map<String, Node> children;
+		/**
+		 * 该节点作为叶子时对应的完整 topicFilter，用于 O(1) 查 Subscription Identifier。
+		 * <p>
+		 * 写入订阅时按插入时的原始过滤器字符串记录（含 {@code $share/{group}/}、{@code $queue/} 前缀），
+		 * 匹配时无需再按 clientId 反查全量订阅表。
+		 */
+		private volatile String idKeyTopic;
 
 		private Node(Map<String, Byte> subscriptions, Map<String, Node> children) {
 			this.subscriptions = subscriptions;
@@ -180,7 +187,7 @@ public class TrieTopicManager {
 			// 普通订阅按是否含通配符分流：精确 -> Map，通配 -> 前缀树
 			if (MqttCodecUtil.isTopicFilter(topic)) {
 				isNewSubscription = addTrieSubscribe(wildcardRoot, topic, clientId, (byte) mqttQoS, noLocal,
-					retainAsPublished, (byte) retainHandling, false);
+					retainAsPublished, (byte) retainHandling, false, null);
 			} else {
 				Map<String, Byte> subscriptions = CollUtil.computeIfAbsent(this.exactSubscriptions, topic,
 					k -> new ConcurrentHashMap<>(CHILDREN_CAPACITY));
@@ -192,14 +199,15 @@ public class TrieTopicManager {
 			int prefixLen = TopicFilterType.SHARE_QUEUE_PREFIX.length();
 			// 去掉 $queue/ 前缀后再写入前缀树
 			isNewSubscription = addTrieSubscribe(queue, topic.substring(prefixLen), clientId, (byte) mqttQoS,
-				noLocal, retainAsPublished, (byte) retainHandling, true);
+				noLocal, retainAsPublished, (byte) retainHandling, true, TopicFilterType.SHARE_QUEUE_PREFIX);
 		} else if (TopicFilterType.SHARE == topicFilterType) {
 			String groupName = TopicFilterType.getShareGroupName(topic);
 			Node groupNode = share.computeIfAbsent(groupName, k -> Node.getRoot());
 			int prefixLen = TopicFilterType.SHARE_GROUP_PREFIX.length() + groupName.length() + 1;
 			// 去掉 $share/{group}/ 前缀后再写入该组的前缀树
 			isNewSubscription = addTrieSubscribe(groupNode, topic.substring(prefixLen), clientId, (byte) mqttQoS,
-				noLocal, retainAsPublished, (byte) retainHandling, true);
+				noLocal, retainAsPublished, (byte) retainHandling, true,
+				TopicFilterType.SHARE_GROUP_PREFIX + groupName + TopicUtil.TOPIC_LAYER);
 		} else {
 			return false;
 		}
@@ -235,20 +243,27 @@ public class TrieTopicManager {
 	/**
 	 * 添加订阅到指定前缀树
 	 *
+	 * @param keyPrefix 写入 subscriptionIds 时使用的过滤器前缀（{@code $queue/}、{@code $share/{group}/}），
+	 *                  普通通配树传 {@code null}
 	 * @return true 表示新增订阅，false 表示替换已有订阅
 	 */
 	private static boolean addTrieSubscribe(Node node, String topicFilter, String clientId, byte mqttQoS,
 										   boolean noLocal, boolean retainAsPublished, byte retainHandling,
-										   boolean shareTree) {
+										   boolean shareTree, String keyPrefix) {
 		Node prev = node;
 		// 按 / 层级拆分为 part 数组，如 "/a/b" -> ["/", "a", "b"]
 		String[] topicParts = TopicUtil.getTopicParts(topicFilter);
 		int partLength = topicParts.length - 1;
+		// 逐层重建完整过滤器：与 getSubscribeRecursively 的拼接规则保持一致，
+		// 保证叶子节点记录的 idKeyTopic 就是 subscriptionIds 使用的键。
+		String idKeyTopic = null;
 		for (int i = 0; i < topicParts.length; i++) {
 			// 逐层创建或查找子节点，+ / # 也作为普通 part 存储
 			prev = shareTree ? prev.addShareChildIfAbsent(topicParts[i]) : prev.addChildIfAbsent(topicParts[i]);
+			idKeyTopic = appendTopicPart(idKeyTopic, keyPrefix, topicParts[i]);
 			if (i == partLength) {
 				assert prev.subscriptions != null;
+				prev.idKeyTopic = idKeyTopic;
 				return putSubscription(prev.subscriptions, clientId, mqttQoS, noLocal,
 					retainAsPublished, retainHandling);
 			}
@@ -256,23 +271,37 @@ public class TrieTopicManager {
 		return false;
 	}
 
+	/**
+	 * 逐层拼接完整 topicFilter。
+	 *
+	 * @param current   已拼接的前缀，{@code null} 表示尚未开始
+	 * @param keyPrefix 树级前缀（{@code $queue/}、{@code $share/{group}/}），普通通配树为 {@code null}
+	 * @param part      当前层级片段
+	 * @return 拼接后的过滤器
+	 */
+	private static String appendTopicPart(String current, String keyPrefix, String part) {
+		if (current == null) {
+			return keyPrefix == null ? part : keyPrefix + part;
+		}
+		// 空层级也是独立一层，统一用 / 连接
+		return current + MqttCodecUtil.TOPIC_LAYER + part;
+	}
+
+	/**
+	 * 写入订阅选项。
+	 * <p>
+	 * spec 3.8.4：同一 clientId 对同一完整过滤器重复订阅时，**新选项整体覆盖旧选项**，
+	 * 不能与旧值合并——合并会让「QoS 1 改订阅为 QoS 0」之类的降级不生效。
+	 * 不同过滤器同时命中同一 topic 时的聚合规则在匹配阶段（{@link #mergeSubscribeData}）处理。
+	 *
+	 * @return true 表示新增订阅，false 表示覆盖已有订阅
+	 */
 	private static boolean putSubscription(Map<String, Byte> subscriptions, String clientId, byte mqttQoS,
 										   boolean noLocal, boolean retainAsPublished, byte retainHandling) {
 		Byte existingEncoded = subscriptions.get(clientId);
-		if (existingEncoded == null) {
-			SubscribeData data = SubscribeData.of(mqttQoS, noLocal, retainAsPublished, retainHandling);
-			subscriptions.put(clientId, data.encoded);
-			return true;
-		}
-		// 同一 client 重复订阅同一 topic 时按字段合并：
-		// QoS 取较大值、noLocal / retainAsPublished 取或、retainHandling 取较大值（更严格档位）
-		SubscribeData existing = SubscribeData.decode(existingEncoded);
-		byte maxQos = MAX_QOS.apply(existing.qos, mqttQoS);
-		boolean mergedNoLocal = existing.noLocal || noLocal;
-		boolean mergedRap = existing.retainAsPublished || retainAsPublished;
-		byte mergedRh = existing.retainHandling > retainHandling ? existing.retainHandling : retainHandling;
-		subscriptions.put(clientId, SubscribeData.of(maxQos, mergedNoLocal, mergedRap, mergedRh).encoded);
-		return false;
+		SubscribeData data = SubscribeData.of(mqttQoS, noLocal, retainAsPublished, retainHandling);
+		subscriptions.put(clientId, data.encoded);
+		return existingEncoded == null;
 	}
 
 	/**
@@ -466,23 +495,10 @@ public class TrieTopicManager {
 		assert child.children != null;
 		for (Map.Entry<String, Node> entry : child.children.entrySet()) {
 			String nodePartStr = entry.getKey();
-			// 处理 leading/trailing / 等边界，避免拼接出错误 topic
-			String topicPrefix = isNotNeedAppendTopicLayer(childPart, nodePartStr) ?
-				childPart + nodePartStr : childPart + MqttCodecUtil.TOPIC_LAYER + nodePartStr;
+			// 空层级也是独立一层，统一用 / 连接
+			String topicPrefix = childPart + MqttCodecUtil.TOPIC_LAYER + nodePartStr;
 			getSubscribeRecursively(subscribeList, entry.getValue(), topicPrefix, clientId);
 		}
-	}
-
-	/**
-	 * 判断是否需要添加层级
-	 *
-	 * @param prefix prefix
-	 * @param suffix suffix
-	 * @return 是否需要添加层级
-	 */
-	private static boolean isNotNeedAppendTopicLayer(String prefix, String suffix) {
-		// 如 prefix="/" 或 suffix="/" 时，相邻层级本身已含 /，无需再插入分隔符
-		return TopicUtil.TOPIC_LAYER.equals(prefix) || prefix.endsWith("//") || TopicUtil.TOPIC_LAYER.equals(suffix);
 	}
 
 	/**
@@ -495,21 +511,22 @@ public class TrieTopicManager {
 	public Byte searchSubscribe(String topicName, String clientId) {
 		String[] topicParts = TopicUtil.getTopicParts(topicName);
 		Map<String, SubscribeData> subscribeMap = new HashMap<>(32);
+		Map<String, Integer> subscriptionIdMap = new HashMap<>(8);
 		// 发布热路径：先 O(1) 查精确订阅，再递归匹配通配与共享
-		mergeExactSubscriptions(topicName, subscribeMap);
-		searchSubscribeRecursively(wildcardRoot, subscribeMap, topicParts, 0);
+		mergeExactSubscriptions(topicName, subscribeMap, subscriptionIdMap);
+		searchSubscribeRecursively(wildcardRoot, subscribeMap, subscriptionIdMap, topicParts, 0);
 		SubscribeData data = subscribeMap.get(clientId);
 		if (data != null) {
 			return data.qos;
 		}
 		// 依次查找 $queue 与各 $share 组，命中即返回（用于 PUBACK QoS 确认）
-		searchSubscribeRecursively(queue, subscribeMap, topicParts, 0);
+		searchSubscribeRecursively(queue, subscribeMap, subscriptionIdMap, topicParts, 0);
 		data = subscribeMap.get(clientId);
 		if (data != null) {
 			return data.qos;
 		}
 		for (Node node : share.values()) {
-			searchSubscribeRecursively(node, subscribeMap, topicParts, 0);
+			searchSubscribeRecursively(node, subscribeMap, subscriptionIdMap, topicParts, 0);
 		}
 		data = subscribeMap.get(clientId);
 		return data != null ? data.qos : null;
@@ -524,53 +541,49 @@ public class TrieTopicManager {
 	public List<Subscribe> searchSubscribe(String topicName) {
 		String[] topicParts = TopicUtil.getTopicParts(topicName);
 		Map<String, SubscribeData> subscribeMap = new HashMap<>(32);
-		mergeExactSubscriptions(topicName, subscribeMap);
-		searchSubscribeRecursively(wildcardRoot, subscribeMap, topicParts, 0);
+		// 命中时一并取出的 Subscription Identifier（spec 3.3.2.3.5）：
+		// 按命中节点记录的过滤器直接查表，避免为每个命中者反查全量订阅。
+		Map<String, Integer> subscriptionIdMap = new HashMap<>(8);
+		mergeExactSubscriptions(topicName, subscribeMap, subscriptionIdMap);
+		searchSubscribeRecursively(wildcardRoot, subscribeMap, subscriptionIdMap, topicParts, 0);
 		// $queue 共享：组内多 client 随机选一个
 		Map<String, SubscribeData> queueSubscribeMap = new HashMap<>(8);
-		searchSubscribeRecursively(queue, queueSubscribeMap, topicParts, 0);
+		Map<String, Integer> queueSubscriptionIdMap = new HashMap<>(8);
+		searchSubscribeRecursively(queue, queueSubscribeMap, queueSubscriptionIdMap, topicParts, 0);
 		if (!queueSubscribeMap.isEmpty()) {
-			randomStrategy(subscribeMap, queueSubscribeMap);
+			randomStrategy(subscribeMap, subscriptionIdMap, queueSubscribeMap, queueSubscriptionIdMap);
 		}
 		// 分组订阅：每组独立随机选一个 client
 		for (Node node : share.values()) {
 			Map<String, SubscribeData> shareSubscribeMap = new HashMap<>(8);
-			searchSubscribeRecursively(node, shareSubscribeMap, topicParts, 0);
+			Map<String, Integer> shareSubscriptionIdMap = new HashMap<>(8);
+			searchSubscribeRecursively(node, shareSubscribeMap, shareSubscriptionIdMap, topicParts, 0);
 			if (!shareSubscribeMap.isEmpty()) {
-				randomStrategy(subscribeMap, shareSubscribeMap);
+				randomStrategy(subscribeMap, subscriptionIdMap, shareSubscribeMap, shareSubscriptionIdMap);
 			}
 		}
 		List<Subscribe> subscribeList = new ArrayList<>();
-		// subscriptionId 是 MQTT 5.0 特性：无 id 的常规路径零开销。
-		// 搜索结果只保留享元 SubscribeData，丢失了命中的 topicFilter，
-		// 这里按 clientId 取其全量订阅，筛出真正匹配当前 topic 的那条来回填 id。
-		boolean withSubscriptionId = !subscriptionIds.isEmpty();
 		for (Map.Entry<String, SubscribeData> entry : subscribeMap.entrySet()) {
 			String clientId = entry.getKey();
 			SubscribeData data = entry.getValue();
-			int subscriptionId = 0;
-			if (withSubscriptionId) {
-				for (Subscribe owned : getSubscriptions(clientId)) {
-					if (owned.getSubscriptionId() > 0 && new TopicFilter(owned.getTopicFilter()).match(topicName)) {
-						subscriptionId = owned.getSubscriptionId();
-						break;
-					}
-				}
-			}
+			int subscriptionId = subscriptionIdMap.getOrDefault(clientId, 0);
 			subscribeList.add(new Subscribe(clientId, data.qos, data.noLocal,
 				data.retainAsPublished, data.retainHandling, subscriptionId));
 		}
 		subscribeMap.clear();
+		subscriptionIdMap.clear();
 		return subscribeList;
 	}
 
 	/**
 	 * 合并精确订阅到结果集（topicName 与 topicFilter 完全一致时才命中）
 	 *
-	 * @param topicName    发布的 topic，不含通配符
-	 * @param subscribeMap 待合并的结果集
+	 * @param topicName         发布的 topic，不含通配符
+	 * @param subscribeMap      待合并的结果集
+	 * @param subscriptionIdMap 待合并的 Subscription Identifier
 	 */
-	private void mergeExactSubscriptions(String topicName, Map<String, SubscribeData> subscribeMap) {
+	private void mergeExactSubscriptions(String topicName, Map<String, SubscribeData> subscribeMap,
+										 Map<String, Integer> subscriptionIdMap) {
 		Map<String, Byte> subscriptions = exactSubscriptions.get(topicName);
 		if (subscriptions == null || subscriptions.isEmpty()) {
 			return;
@@ -578,6 +591,7 @@ public class TrieTopicManager {
 		for (Map.Entry<String, Byte> entry : subscriptions.entrySet()) {
 			SubscribeData data = SubscribeData.decode(entry.getValue());
 			subscribeMap.merge(entry.getKey(), data, TrieTopicManager::mergeSubscribeData);
+			mergeSubscriptionId(topicName, entry.getKey(), subscriptionIdMap);
 		}
 	}
 
@@ -589,29 +603,30 @@ public class TrieTopicManager {
 		// 任一匹配订阅允许本地消息时就必须投递；任一要求 RAP 时保留原 RETAIN 标志。
 		boolean mergedNoLocal = old.noLocal && val.noLocal;
 		boolean mergedRetainAsPublished = old.retainAsPublished || val.retainAsPublished;
-		// retainHandling 取更严格的档位，与 putSubscription 的合并语义保持一致，避免结果依赖合并顺序
+		// retainHandling 取更严格的档位，避免结果依赖合并顺序
 		byte maxRetainHandling = old.retainHandling > val.retainHandling ? old.retainHandling : val.retainHandling;
 		return SubscribeData.of(maxQos, mergedNoLocal, mergedRetainAsPublished, maxRetainHandling);
 	}
 
-	private static void searchSubscribeRecursively(Node node, Map<String, SubscribeData> subscribeMap, String[] topicParts, int index) {
+	private void searchSubscribeRecursively(Node node, Map<String, SubscribeData> subscribeMap,
+											Map<String, Integer> subscriptionIdMap, String[] topicParts, int index) {
 		if (index >= topicParts.length) {
 			return;
 		}
 		// # 匹配当前层级及后续所有层级，无需继续向下递归
-		mergeSubscriptions(node.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap);
+		mergeSubscriptions(node.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap, subscriptionIdMap);
 		int topicPartLen = topicParts.length - 1;
 		// + 匹配当前层级任意一个 part
 		Node nodeOne = node.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_ONE);
 		if (nodeOne != null) {
 			if (index == topicPartLen) {
 				// + 在 filter 末尾：匹配 topic 的最后一个 part
-				mergeSubscriptions(nodeOne, subscribeMap);
+				mergeSubscriptions(nodeOne, subscribeMap, subscriptionIdMap);
 				// 同时检查末尾 # 子节点，如 filter "a/+/#" 匹配 topic "a/b"（# 匹配零个层级）
-				mergeSubscriptions(nodeOne.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap);
+				mergeSubscriptions(nodeOne.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap, subscriptionIdMap);
 			} else {
 				// + 在中间：跳过当前 part，继续匹配下一层
-				searchSubscribeRecursively(nodeOne, subscribeMap, topicParts, index + 1);
+				searchSubscribeRecursively(nodeOne, subscribeMap, subscriptionIdMap, topicParts, index + 1);
 			}
 		}
 		String topicPart = topicParts[index];
@@ -619,11 +634,11 @@ public class TrieTopicManager {
 		if (nodePart != null) {
 			if (index == topicPartLen) {
 				// 精确 part 匹配到 topic 末尾，收集该节点上的订阅
-				mergeSubscriptions(nodePart, subscribeMap);
+				mergeSubscriptions(nodePart, subscribeMap, subscriptionIdMap);
 				// 同时检查末尾 # 子节点，如 filter "a/b/#" 匹配 topic "a/b"
-				mergeSubscriptions(nodePart.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap);
+				mergeSubscriptions(nodePart.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap, subscriptionIdMap);
 			} else {
-				searchSubscribeRecursively(nodePart, subscribeMap, topicParts, index + 1);
+				searchSubscribeRecursively(nodePart, subscribeMap, subscriptionIdMap, topicParts, index + 1);
 			}
 		}
 	}
@@ -631,16 +646,35 @@ public class TrieTopicManager {
 	/**
 	 * 合并节点上的订阅到结果集
 	 *
-	 * @param node         前缀树节点，可以为 null
-	 * @param subscribeMap 待合并的结果集
+	 * @param node              前缀树节点，可以为 null
+	 * @param subscribeMap      待合并的结果集
+	 * @param subscriptionIdMap 待合并的 Subscription Identifier
 	 */
-	private static void mergeSubscriptions(Node node, Map<String, SubscribeData> subscribeMap) {
+	private void mergeSubscriptions(Node node, Map<String, SubscribeData> subscribeMap,
+									Map<String, Integer> subscriptionIdMap) {
 		if (node == null || node.subscriptions == null) {
 			return;
 		}
+		String idKeyTopic = node.idKeyTopic;
 		for (Map.Entry<String, Byte> entry : node.subscriptions.entrySet()) {
 			SubscribeData data = SubscribeData.decode(entry.getValue());
 			subscribeMap.merge(entry.getKey(), data, TrieTopicManager::mergeSubscribeData);
+			if (idKeyTopic != null) {
+				mergeSubscriptionId(idKeyTopic, entry.getKey(), subscriptionIdMap);
+			}
+		}
+	}
+
+	/**
+	 * 合并命中订阅的 Subscription Identifier（spec 3.3.2.3.5）。
+	 * <p>
+	 * 同一 client 命中多个过滤器时按首次命中取值：下行报文只携带一个 Subscription Identifier，
+	 * 与 {@link Subscribe#setSubscriptionId(int)} 的单值模型保持一致。
+	 */
+	private void mergeSubscriptionId(String topicFilter, String clientId, Map<String, Integer> subscriptionIdMap) {
+		Integer subscriptionId = subscriptionIds.get(buildSubscriptionIdKey(topicFilter, clientId));
+		if (subscriptionId != null && subscriptionId > 0) {
+			subscriptionIdMap.putIfAbsent(clientId, subscriptionId);
 		}
 	}
 
@@ -668,10 +702,14 @@ public class TrieTopicManager {
 	/**
 	 * 负载均衡策略：随机方式
 	 *
-	 * @param subscribeMap       订阅的 map
-	 * @param randomSubscribeMap 分组订阅的 map
+	 * @param subscribeMap         订阅的 map
+	 * @param subscriptionIdMap    订阅的 Subscription Identifier
+	 * @param randomSubscribeMap   分组订阅的 map
+	 * @param randomIdMap          分组订阅的 Subscription Identifier
 	 */
-	private static void randomStrategy(Map<String, SubscribeData> subscribeMap, Map<String, SubscribeData> randomSubscribeMap) {
+	private static void randomStrategy(Map<String, SubscribeData> subscribeMap, Map<String, Integer> subscriptionIdMap,
+										Map<String, SubscribeData> randomSubscribeMap,
+										Map<String, Integer> randomIdMap) {
 		String[] keys = randomSubscribeMap.keySet().toArray(new String[0]);
 		int keyLength = keys.length;
 		// 共享订阅语义：同一组内每条消息只投递给一个 client
@@ -679,6 +717,10 @@ public class TrieTopicManager {
 		SubscribeData data = randomSubscribeMap.get(key);
 		// 若该 client 同时有普通订阅，merge 取较大 QoS
 		subscribeMap.merge(key, data, TrieTopicManager::mergeSubscribeData);
+		Integer subscriptionId = randomIdMap.get(key);
+		if (subscriptionId != null && subscriptionId > 0) {
+			subscriptionIdMap.putIfAbsent(key, subscriptionId);
+		}
 	}
 
 }

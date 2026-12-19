@@ -121,6 +121,28 @@ class H2InflightStoreTest {
 		assertEquals("alice", aliceEntries.get(0).getClientId());
 	}
 
+	/**
+	 * clientId 允许包含 ':'，此时两个 clientId 的存储键前缀相同，
+	 * 只按前缀匹配会把别人的 QoS 1/2 在途消息串到自己名下。
+	 */
+	@Test
+	void listByClientMustNotLeakPrefixedClientId() throws InterruptedException {
+		long expireAt = System.currentTimeMillis() + 30_000L;
+		inflightStore.put("dev", 1, expireAt, "t/dev", "a".getBytes(), 1);
+		inflightStore.put("dev:1", 2, expireAt, "t/dev1", "b".getBytes(), 1);
+		inflightStore.awaitWrites();
+
+		List<InflightStore.InflightEntry> devEntries = inflightStore.listByClient("dev");
+		assertEquals(1, devEntries.size(), "prefixed clientId must not leak into another client's inflight list");
+		assertEquals("dev", devEntries.get(0).getClientId());
+		assertEquals(1, devEntries.get(0).getPacketId());
+
+		List<InflightStore.InflightEntry> dev1Entries = inflightStore.listByClient("dev:1");
+		assertEquals(1, dev1Entries.size());
+		assertEquals("dev:1", dev1Entries.get(0).getClientId());
+		assertEquals(2, dev1Entries.get(0).getPacketId());
+	}
+
 	@Test
 	void testRemoveExpired() throws InterruptedException {
 		long pastExpiry = System.currentTimeMillis() - 1_000L;

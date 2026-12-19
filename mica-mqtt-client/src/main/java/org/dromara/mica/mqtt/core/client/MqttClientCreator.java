@@ -893,7 +893,9 @@ public final class MqttClientCreator {
 		try {
 			TioClient tioClient = new TioClient(clientConfig);
 			clientAioListener.setTioClient(tioClient);
-			return new MqttClient(tioClient, this);
+			MqttClient mqttClient = new MqttClient(tioClient, this);
+			clientAioListener.setMqttClient(mqttClient);
+			return mqttClient;
 		} catch (Exception e) {
 			throw new IllegalStateException("Mica mqtt client start fail.", e);
 		}

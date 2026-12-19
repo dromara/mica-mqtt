@@ -31,17 +31,21 @@ import net.dreamlu.mica.net.utils.timer.TimerTask;
 import net.dreamlu.mica.net.utils.timer.TimerTaskService;
 import org.dromara.mica.mqtt.codec.MqttCodecUtil;
 import org.dromara.mica.mqtt.codec.MqttDecoder;
+import org.dromara.mica.mqtt.codec.MqttMessageType;
 import org.dromara.mica.mqtt.codec.MqttQoS;
 import org.dromara.mica.mqtt.codec.codes.MqttDisconnectReasonCode;
 import org.dromara.mica.mqtt.codec.message.MqttMessage;
 import org.dromara.mica.mqtt.codec.message.MqttPublishMessage;
 import org.dromara.mica.mqtt.codec.message.builder.MqttDisconnectBuilder;
+import org.dromara.mica.mqtt.codec.message.header.MqttFixedHeader;
+import org.dromara.mica.mqtt.codec.message.header.MqttMessageIdVariableHeader;
 import org.dromara.mica.mqtt.codec.message.properties.MqttDisconnectProperties;
 import org.dromara.mica.mqtt.codec.properties.IntegerProperty;
 import org.dromara.mica.mqtt.codec.properties.MqttProperties;
 import org.dromara.mica.mqtt.codec.properties.MqttProperty;
 import org.dromara.mica.mqtt.codec.properties.MqttPropertyType;
 import org.dromara.mica.mqtt.core.common.MqttPendingPublish;
+import org.dromara.mica.mqtt.core.common.TopicFilter;
 import org.dromara.mica.mqtt.core.common.TopicFilter;
 import org.dromara.mica.mqtt.core.serializer.MqttSerializer;
 import org.dromara.mica.mqtt.core.server.enums.MessageType;
@@ -56,6 +60,7 @@ import org.dromara.mica.mqtt.core.util.TopicUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -259,18 +264,29 @@ public final class MqttServer {
 		if (isHighLevelQoS) {
 			MqttPendingPublish pendingPublish = new MqttPendingPublish(message, qos);
 			if (!sessionManager.tryAddPendingPublish(clientId, messageId, pendingPublish)) {
+				// 下行窗口已满：进入待发送队列；队列也满则明确拒绝，避免慢接收端撑爆内存
 				PublishBacklogEntry entry = new PublishBacklogEntry(topic, newPayload, qos, subMqttQoS, retain, properties);
-				sessionManager.addPendingPublishBacklog(clientId, entry);
+				if (!sessionManager.tryAddPendingPublishBacklog(clientId, entry)) {
+					logger.warn("Mqtt Topic:{} qos:{} publish rejected, backlog full clientId:{} limit:{} backlog:{}",
+						topic, mqttQoS, clientId,
+						serverCreator.getMaxPublishBacklogSize(),
+						sessionManager.getPendingPublishBacklogSize(clientId));
+					return false;
+				}
 				if (logger.isDebugEnabled()) {
 					logger.debug("MQTT Topic:{} qos:{} publish backloged (Receive Maximum exceeded) clientId:{} pending:{} limit:{} backlog:{}",
 						topic, mqttQoS, clientId,
-						sessionManager.getPendingPublishCount(clientId),
+						sessionManager.getPendingPublishQuotaCount(clientId),
 						sessionManager.getClientReceiveMaximum(clientId),
 						sessionManager.getPendingPublishBacklogSize(clientId));
 				}
 				return true;
 			}
-			pendingPublish.startPublishRetransmissionTimer(taskService, context);
+			// MQTT 5 不在同一连接上按定时器重复发 PUBLISH（spec 4.4）：
+			// 在途状态保留，等会话恢复时按原阶段续发。
+			if (!MqttCodecUtil.isMqtt5(context)) {
+				pendingPublish.startPublishRetransmissionTimer(taskService, context);
+			}
 		}
 		// 发送消息
 		boolean result = Tio.send(context, message);
@@ -279,16 +295,144 @@ public final class MqttServer {
 	}
 
 	/**
-	 * PR7（P1.7）：从 clientId 的 backlog 队列中取出一条待发送 PUBLISH 并重新走 {@link #publish} 路径。
+	 * 推进客户端的待发队列。
 	 * <p>
-	 * 在 PUBACK/PUBCOMP 处理线程上调用：释放 in-flight 配额后，循环尝试发送 backlog 里的下一条
-	 * （可能正好空出多个配额，因此用 while 直到 Receive Maximum 重新填满或 backlog 空）。
-	 * 不会无限循环：每条新发出的 PUBLISH 会重新占用一个 in-flight 配额。
+	 * 顺序固定为：旧会话在途续发 → 离线队列回放 → 在线积压出队。
 	 *
 	 * @param context ChannelContext（用于在 publish 中重新构造 ChannelContext 路径）
 	 * @param clientId clientId
 	 */
 	public void drainPublishBacklog(ChannelContext context, String clientId) {
+		if (context == null || context.isClosed()) {
+			return;
+		}
+		// 1. 旧会话在途续发（按原编号、原 QoS 阶段）
+		resumePendingPublishes(context, clientId);
+		// 2. 离线队列回放
+		replayOfflineMessages(context, clientId);
+		// 3. 在线积压出队
+		drainBacklogEntries(context, clientId);
+	}
+
+	/**
+	 * 续发旧会话的在途消息。
+	 * <ol>
+	 *     <li>QoS2 已收到 PUBREC 的记录：续发 PUBREL（spec 4.3.3），不占用 PUBLISH 额度；</li>
+	 *     <li>其余记录：按原编号续发带 DUP 的 PUBLISH，占用本连接额度；
+	 *         额度不足时保留待发状态，等 ACK 释放额度后由 {@link #drainPublishBacklog} 继续推进。</li>
+	 * </ol>
+	 *
+	 * @return 本次续发的报文数
+	 */
+	private int resumePendingPublishes(ChannelContext context, String clientId) {
+		List<MqttPendingPublish> pendingPublishes = sessionManager.getPendingPublishes(clientId);
+		if (pendingPublishes == null || pendingPublishes.isEmpty()) {
+			return 0;
+		}
+		// 按原编号升序，保证续发顺序与原发送顺序一致
+		pendingPublishes.sort(Comparator.comparingInt(MqttServer::packetIdOf));
+		int sent = 0;
+		for (MqttPendingPublish pendingPublish : pendingPublishes) {
+			if (pendingPublish == null || pendingPublish.isResumed()) {
+				// 本连接已续发过，不再重复推送
+				continue;
+			}
+			MqttPublishMessage origin = pendingPublish.getMessage();
+			if (origin == null) {
+				continue;
+			}
+			int packetId = origin.variableHeader().packetId();
+			if (sessionManager.isPubRecReceived(clientId, packetId)) {
+				MqttMessage pubRelMessage = new MqttMessage(
+					new MqttFixedHeader(MqttMessageType.PUBREL, false, MqttQoS.QOS1, false, 0),
+					MqttMessageIdVariableHeader.from(packetId)
+				);
+				pendingPublish.setPubRelMessage(pubRelMessage);
+				// 先启动重传定时器再发送：避免 ack 抢跑后定时器作用在已被移除的条目上（产生无谓重传）
+				pendingPublish.startPubRelRetransmissionTimer(taskService, context);
+				Tio.send(context, pubRelMessage);
+				pendingPublish.markResumed();
+				logger.debug("Session resume - PubRel resend clientId:{} packetId:{}", clientId, packetId);
+				sent++;
+				continue;
+			}
+			// 续发 PUBLISH 要占用本连接额度；额度不足则等待后续 ACK 释放后继续
+			if (!sessionManager.tryAddPendingPublish(clientId, packetId, pendingPublish)) {
+				break;
+			}
+			MqttPublishMessage dupMessage = MqttPublishMessage.builder()
+				.topicName(origin.variableHeader().topicName())
+				.payload(origin.payload())
+				.qos(origin.fixedHeader().qosLevel())
+				.isDup(true)
+				.retained(false)
+				.messageId(packetId)
+				.properties(origin.variableHeader().properties())
+				.build();
+			// 先启动重传定时器再发送（同上：避免 ack 抢跑导致孤儿定时器反复重传）
+			if (!MqttCodecUtil.isMqtt5(context)) {
+				pendingPublish.startPublishRetransmissionTimer(taskService, context);
+			}
+			Tio.send(context, dupMessage);
+			pendingPublish.markResumed();
+			logger.debug("Session resume - Publish dup resend clientId:{} packetId:{}", clientId, packetId);
+			sent++;
+		}
+		return sent;
+	}
+
+	/**
+	 * 回放离线队列。
+	 * <p>
+	 * QoS&gt;0 的离线消息与实时投递共用本连接额度：额度不足时放回队首保持顺序，
+	 * 等 PUBACK/PUBCOMP 释放额度后由 {@link #drainPublishBacklog} 继续回放。
+	 *
+	 * @return 本次回放的报文数
+	 */
+	private int replayOfflineMessages(ChannelContext context, String clientId) {
+		int sent = 0;
+		while (true) {
+			Message offlineMessage = sessionManager.pollOfflineMessage(clientId);
+			if (offlineMessage == null) {
+				break;
+			}
+			MqttQoS qos = MqttQoS.valueOf(offlineMessage.getQos());
+			if (MqttQoS.QOS0 != qos && isReceiveMaximumExceeded(clientId)) {
+				// 额度不足：放回队首，保持原有顺序
+				sessionManager.pushOfflineMessageFirst(clientId, offlineMessage);
+				break;
+			}
+			publishOfflineMessage(context, clientId, offlineMessage, qos);
+			sent++;
+		}
+		if (sent > 0) {
+			logger.info("Session resume - offline messages replayed clientId:{} count:{}", clientId, sent);
+		}
+		return sent;
+	}
+
+	/**
+	 * 下发一条离线消息：按当前订阅重建属性（Subscription Identifier）后走统一下行路径。
+	 */
+	private void publishOfflineMessage(ChannelContext context, String clientId, Message offlineMessage, MqttQoS qos) {
+		int subscriptionId = findSubscriptionId(clientId, offlineMessage.getTopic());
+		MqttProperties properties = resolveSubscriptionProperties(context, offlineMessage.getProperties(), subscriptionId);
+		publish(context, clientId, offlineMessage.getTopic(), offlineMessage.getPayload(),
+			qos, qos.value(), false, properties);
+	}
+
+	/**
+	 * 取在途消息的 packetId，用于排序。
+	 */
+	private static int packetIdOf(MqttPendingPublish pendingPublish) {
+		MqttPublishMessage message = pendingPublish == null ? null : pendingPublish.getMessage();
+		return message == null ? 0 : message.variableHeader().packetId();
+	}
+
+	/**
+	 * 在线积压队列出队：额度允许时逐条发送。
+	 */
+	private void drainBacklogEntries(ChannelContext context, String clientId) {
 		// 循环直到 Receive Maximum 满或 backlog 空。防御性设置上限避免极端情况下死循环。
 		int maxIterations = sessionManager.getClientReceiveMaximum(clientId);
 		if (maxIterations < 1) {
@@ -321,7 +465,7 @@ public final class MqttServer {
 			logger.warn("MQTT publish blocked due to invalid Receive Maximum clientId:{} receiveMaximum:{}", clientId, receiveMaximum);
 			return true;
 		}
-		int pendingCount = sessionManager.getPendingPublishCount(clientId);
+		int pendingCount = sessionManager.getPendingPublishQuotaCount(clientId);
 		return pendingCount >= receiveMaximum;
 	}
 
@@ -614,17 +758,7 @@ public final class MqttServer {
 		if (context == null || context.isClosed()) {
 			return false;
 		}
-		int subscriptionId = 0;
-		List<Subscribe> subscriptions = sessionManager.getSubscriptions(clientId);
-		if (subscriptions != null) {
-			for (Subscribe subscribe : subscriptions) {
-				if (subscribe.getTopicFilter() != null
-					&& new TopicFilter(subscribe.getTopicFilter()).match(topic)) {
-					subscriptionId = subscribe.getSubscriptionId();
-					break;
-				}
-			}
-		}
+		int subscriptionId = findSubscriptionId(clientId, topic);
 		MqttProperties effectiveProperties = resolveSubscriptionProperties(
 			context, properties, subscriptionId);
 		return publish(context, clientId, topic, payload, qos, subscriptionQos, retain, effectiveProperties);
@@ -644,7 +778,7 @@ public final class MqttServer {
 	 * @param subscriptionId 当前匹配的订阅关联的 Subscription Identifier
 	 * @return 合并后的 properties
 	 */
-	private MqttProperties resolveSubscriptionProperties(ChannelContext context, MqttProperties source, int subscriptionId) {
+	public MqttProperties resolveSubscriptionProperties(ChannelContext context, MqttProperties source, int subscriptionId) {
 		if (subscriptionId <= 0) {
 			return source;
 		}
@@ -658,6 +792,29 @@ public final class MqttServer {
 		}
 		merged.add(new IntegerProperty(MqttPropertyType.SUBSCRIPTION_IDENTIFIER, subscriptionId));
 		return merged;
+	}
+
+	/**
+	 * 查找客户端命中该 topic 的订阅标识（spec 3.3.2.3.5）。
+	 * <p>
+	 * 离线回放等冷路径使用：同一 client 命中多个过滤器时取第一个带标识的订阅。
+	 *
+	 * @param clientId 客户端 id
+	 * @param topic    消息主题
+	 * @return Subscription Identifier，未设置返回 0
+	 */
+	public int findSubscriptionId(String clientId, String topic) {
+		List<Subscribe> subscriptions = sessionManager.getSubscriptions(clientId);
+		if (subscriptions == null || subscriptions.isEmpty()) {
+			return 0;
+		}
+		for (Subscribe subscribe : subscriptions) {
+			if (subscribe.getSubscriptionId() > 0 && subscribe.getTopicFilter() != null
+				&& new TopicFilter(subscribe.getTopicFilter()).match(topic)) {
+				return subscribe.getSubscriptionId();
+			}
+		}
+		return 0;
 	}
 
 	/**

@@ -39,8 +39,10 @@ import org.dromara.mica.mqtt.core.common.MqttPendingQos2Publish;
 import org.dromara.mica.mqtt.core.common.TopicFilter;
 import org.dromara.mica.mqtt.core.common.TopicFilterType;
 import org.dromara.mica.mqtt.core.server.model.Message;
+import org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry;
 import org.dromara.mica.mqtt.core.server.model.Subscribe;
 import org.dromara.mica.mqtt.core.server.session.IMqttSessionManager;
+import org.dromara.mica.mqtt.core.server.session.MqttSessionState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -192,9 +194,12 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 		clientNodeMap.put(clientId, clusterManager.getLocalNodeId());
 	}
 
+	@Override
 	public boolean isPersistentSession(String clientId) {
-		return clientId != null && !delegate.isCleanStart(clientId)
-			&& delegate.getSessionExpiryInterval(clientId) != 0;
+		// 持久标志由本地会话管理器按协议判定（3.1.1：Clean Session = false；
+		// MQTT 5.0：Session Expiry Interval > 0），这里不能再用"过期时长 != 0"反推，
+		// 否则永久会话（时长归一化为 0）会被当成非持久会话。
+		return clientId != null && delegate.isPersistentSession(clientId);
 	}
 
 	public void markRemoteClientOffline(String clientId) {
@@ -637,8 +642,13 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 			return;
 		}
 		markLocalClient(session.getClientId());
-		delegate.setSessionExpiryInterval(session.getClientId(),
-			(int) Math.min(Integer.MAX_VALUE, session.getSessionExpirySeconds()), session.isCleanSession());
+		// 能落到 sessionStore 的都是断开后仍然保留的会话，这里按持久会话恢复，
+		// 过期时长为 0 表示永久保留。
+		long expirySeconds = session.getSessionExpirySeconds();
+		int normalisedExpiry = (expirySeconds <= 0L || expirySeconds >= MqttSessionState.NEVER_EXPIRE_SECONDS)
+			? 0
+			: (int) expirySeconds;
+		delegate.bindSession(session.getClientId(), null, session.isCleanSession(), true, normalisedExpiry);
 		List<Subscribe> subscriptions = session.getSubscriptions();
 		if (subscriptions == null) {
 			return;
@@ -722,6 +732,54 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 		return matches;
 	}
 
+	/**
+	 * 丢弃某个客户端在本节点的在途消息（QoS 1/2 持久记录）。
+	 * <p>
+	 * 客户端声明新建会话（Clean Start = 1）时，旧会话的在途消息整体作废，
+	 * 不能在重连后被回放（spec 3.1.2.11.2）。
+	 *
+	 * @param clientId 客户端 ID
+	 */
+	public void discardInflight(String clientId) {
+		if (clientId == null || inflightStore == null) {
+			return;
+		}
+		List<InflightStore.InflightEntry> entries = inflightStore.listByClient(clientId);
+		for (InflightStore.InflightEntry entry : entries) {
+			if (entry != null) {
+				inflightStore.remove(clientId, entry.getPacketId());
+			}
+		}
+	}
+
+	/**
+	 * 丢弃某个客户端在本节点的会话副本：订阅路由、在途消息与持久化记录整体作废。
+	 * <p>
+	 * 用于"新建会话"场景：旧会话的订阅不能在新会话里复活，
+	 * 否则客户端会收到自己没有订阅的主题的消息。
+	 * <p>
+	 * 注意：只用于其它节点持有的会话副本；本节点新建立的会话不能走这里，
+	 * 否则会把客户端刚订阅的主题一并清掉。
+	 *
+	 * @param clientId 客户端 ID
+	 */
+	public void discardSessionCopies(String clientId) {
+		if (clientId == null) {
+			return;
+		}
+		// 逐条移除订阅副本（IMqttSessionManager 只提供按过滤器移除的入口）
+		for (Subscribe subscribe : delegate.getSubscriptions(clientId)) {
+			if (subscribe != null && subscribe.getTopicFilter() != null) {
+				delegate.removeSubscribe(subscribe.getTopicFilter(), clientId);
+			}
+		}
+		routeSubscriptions.remove(clientId);
+		discardInflight(clientId);
+		if (sessionStore != null) {
+			sessionStore.delete(clientId);
+		}
+	}
+
 	private void trackSubscription(Subscribe subscribe) {
 		if (subscribe == null || subscribe.getClientId() == null || subscribe.getTopicFilter() == null) {
 			return;
@@ -791,25 +849,25 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 	 * 本地持久会话记录也会被删掉。
 	 * </p>
 	 *
-	 * @param clientNodeMap the client-to-node mapping to synchronize
+	 * @param remoteClientNodeMap the client-to-node mapping to synchronize
 	 * @param subscriptionMap the client-to-subscriptions mapping to synchronize
 	 */
-	public void syncFullState(Map<String, String> clientNodeMap, Map<String, List<Subscribe>> subscriptionMap) {
-		if (clientNodeMap == null) {
+	public void syncFullState(Map<String, String> remoteClientNodeMap, Map<String, List<Subscribe>> subscriptionMap) {
+		if (remoteClientNodeMap == null) {
 			return;
 		}
 		String localNodeId = clusterManager.getLocalNodeId();
-		for (Map.Entry<String, String> entry : clientNodeMap.entrySet()) {
+		for (Map.Entry<String, String> entry : remoteClientNodeMap.entrySet()) {
 			String clientId = entry.getKey();
 			String owner = entry.getValue();
 			if (localNodeId.equals(owner)) {
 				// 对端认为这个客户端归本节点：本地没记录时补登记为本地
-				if (!localNodeId.equals(clientNodeMap.get(clientId))) {
+				if (!localNodeId.equals(this.clientNodeMap.get(clientId))) {
 					markLocalClient(clientId);
 				}
 				continue;
 			}
-			if (localNodeId.equals(clientNodeMap.get(clientId))) {
+			if (localNodeId.equals(this.clientNodeMap.get(clientId))) {
 				// 本节点正连着这个客户端，归属以本节点为准，不接受对端的覆盖
 				continue;
 			}
@@ -823,6 +881,10 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 		}
 		for (Map.Entry<String, List<Subscribe>> entry : subscriptionMap.entrySet()) {
 			if (entry.getValue() == null) {
+				continue;
+			}
+			// 本节点正连着的客户端，订阅以本地为准，不接受对端快照覆盖
+			if (localNodeId.equals(this.clientNodeMap.get(entry.getKey()))) {
 				continue;
 			}
 			for (Subscribe sub : entry.getValue()) {
@@ -1038,6 +1100,14 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 	}
 
 	@Override
+	public void bindSession(String clientId, String connectionId, boolean cleanStart, boolean persistent, int sessionExpirySeconds) {
+		// 接口默认实现会把 persistent 丢掉（退化成 setSessionExpiryInterval），
+		// 这里必须显式转调，否则协议判定的持久会话在集群节点上会退化为非持久会话。
+		delegate.bindSession(clientId, connectionId, cleanStart, persistent, sessionExpirySeconds);
+		persistSession(clientId);
+	}
+
+	@Override
 	public int getSessionExpiryInterval(String clientId) {
 		return delegate.getSessionExpiryInterval(clientId);
 	}
@@ -1055,6 +1125,131 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 	@Override
 	public int getPendingPublishCount(String clientId) {
 		return delegate.getPendingPublishCount(clientId);
+	}
+
+	@Override
+	public int getPendingPublishQuotaCount(String clientId) {
+		return delegate.getPendingPublishQuotaCount(clientId);
+	}
+
+	@Override
+	public void resetPendingPublishQuota(String clientId) {
+		delegate.resetPendingPublishQuota(clientId);
+	}
+
+	/**
+	 * 在途消息快照，转调本地会话管理器。
+	 * <p>
+	 * {@link IMqttSessionManager} 的默认实现返回空列表，本类若不重写，
+	 * 集群模式下会话恢复拿不到任何在途记录，客户端重连后收不到续发的消息。
+	 * </p>
+	 *
+	 * @param clientId 客户端 id
+	 * @return 在途消息列表
+	 */
+	@Override
+	public List<MqttPendingPublish> getPendingPublishes(String clientId) {
+		return delegate.getPendingPublishes(clientId);
+	}
+
+	@Override
+	public boolean tryAddPendingPublishBacklog(String clientId, PublishBacklogEntry entry) {
+		return delegate.tryAddPendingPublishBacklog(clientId, entry);
+	}
+
+	/**
+	 * 积压入队，转调本地会话管理器。
+	 * <p>
+	 * {@link IMqttSessionManager} 的默认实现是空操作，本类若不重写，
+	 * 集群模式下窗口已满的 PUBLISH 不会进入积压队列，投递被静默丢弃。
+	 * </p>
+	 *
+	 * @param clientId 客户端 id
+	 * @param entry    待发送快照
+	 */
+	@Override
+	public void addPendingPublishBacklog(String clientId, PublishBacklogEntry entry) {
+		delegate.addPendingPublishBacklog(clientId, entry);
+	}
+
+	/**
+	 * 积压出队，转调本地会话管理器（默认实现恒返回 null，会导致积压永不消费）。
+	 *
+	 * @param clientId 客户端 id
+	 * @return 待发送快照
+	 */
+	@Override
+	public PublishBacklogEntry pollPendingPublishBacklog(String clientId) {
+		return delegate.pollPendingPublishBacklog(clientId);
+	}
+
+	/**
+	 * 积压长度，转调本地会话管理器（默认实现恒返回 0，调用方无法观测积压）。
+	 *
+	 * @param clientId 客户端 id
+	 * @return 积压大小
+	 */
+	@Override
+	public int getPendingPublishBacklogSize(String clientId) {
+		return delegate.getPendingPublishBacklogSize(clientId);
+	}
+
+	/**
+	 * 标记 QoS2 在途消息已收到 PUBREC。
+	 * <p>
+	 * 走本类的 {@link #markPendingPublishPubRel}，保证在途存储的 QoS2 阶段同步更新。
+	 *
+	 * @param clientId  客户端 id
+	 * @param messageId packetId
+	 */
+	@Override
+	public void markPubRecReceived(String clientId, int messageId) {
+		markPendingPublishPubRel(clientId, messageId);
+	}
+
+	/**
+	 * 查询 QoS2 在途消息是否已收到 PUBREC，转调本地会话管理器。
+	 *
+	 * @param clientId  客户端 id
+	 * @param messageId packetId
+	 * @return 是否已收到 PUBREC
+	 */
+	@Override
+	public boolean isPubRecReceived(String clientId, int messageId) {
+		return delegate.isPubRecReceived(clientId, messageId);
+	}
+
+	/**
+	 * 标记会话待过期，转调本地会话管理器。
+	 *
+	 * @param clientId 客户端 id
+	 */
+	@Override
+	public void markSessionExpiry(String clientId) {
+		delegate.markSessionExpiry(clientId);
+	}
+
+	/**
+	 * 会话是否仍处于待过期状态，转调本地会话管理器。
+	 *
+	 * @param clientId 客户端 id
+	 * @return 是否仍可被过期回收
+	 */
+	@Override
+	public boolean isSessionPendingExpiry(String clientId) {
+		return delegate.isSessionPendingExpiry(clientId);
+	}
+
+	/**
+	 * 判断会话归属是否仍指向该连接，转调本地会话管理器。
+	 *
+	 * @param clientId     客户端 id
+	 * @param connectionId 连接 id
+	 * @return 是否仍是会话归属
+	 */
+	@Override
+	public boolean isSessionOwner(String clientId, String connectionId) {
+		return delegate.isSessionOwner(clientId, connectionId);
 	}
 
 	@Override

@@ -172,8 +172,11 @@ public class MqttServerCreator {
 	private boolean mqueueStoreQos0 = false;
 	/**
 	 * MQTT5 客户端未携带 Session Expiry Interval 属性时的默认会话过期时间（秒）
+	 * <p>
+	 * spec 3.1.2.11.2：客户端未声明时按 0 处理，即网络连接关闭后会话即结束；
+	 * 这里保留配置项，需要"服务端兜底默认时长"的场景可以显式设置。
 	 */
-	private long sessionExpiryIntervalSeconds = 7200L;
+	private long sessionExpiryIntervalSeconds = 0L;
 	/**
 	 * MQTT3.1.1 持久会话空闲过期时间（秒），0 表示不自动过期
 	 */
@@ -182,6 +185,13 @@ public class MqttServerCreator {
 	 * 每会话在途消息上限，&lt;= 0 表示不限制
 	 */
 	private int maxInflightPerSession = 1000;
+	/**
+	 * 每客户端在线积压（待发送队列）上限，&lt;= 0 表示不限制
+	 * <p>
+	 * 客户端 Receive Maximum 满额后，后续 QoS&gt;0 的 PUBLISH 会进入待发送队列；
+	 * 队列达到上限后新的投递被明确拒绝（返回 false 并打日志），避免慢接收端把服务端内存撑爆。
+	 */
+	private int maxPublishBacklogSize = 1000;
 	/**
 	 * session 监听
 	 */
@@ -390,6 +400,22 @@ public class MqttServerCreator {
 		return messageStore;
 	}
 
+	/**
+	 * 获取消息存储，未显式配置时创建默认的内存实现。
+	 * <p>
+	 * 这是消息存储的唯一装配入口：集群模式需要在 build 之前拿到同一个实例做包装，
+	 * 若各自创建默认实现，默认组就不会被集群复制。
+	 * </p>
+	 *
+	 * @return 消息存储
+	 */
+	public IMqttMessageStore getOrCreateMessageStore() {
+		if (this.messageStore == null) {
+			this.messageStore = new InMemoryMqttMessageStore();
+		}
+		return this.messageStore;
+	}
+
 	public MqttServerCreator messageStore(IMqttMessageStore messageStore) {
 		this.messageStore = messageStore;
 		return this;
@@ -457,7 +483,9 @@ public class MqttServerCreator {
 	}
 
 	/**
-	 * MQTT5 客户端未携带 Session Expiry Interval 属性时的默认会话过期时间（秒），默认 7200。
+	 * MQTT5 客户端未携带 Session Expiry Interval 属性时的默认会话过期时间（秒），默认 0。
+	 * <p>
+	 * spec 3.1.2.11.2：客户端未声明时按 0 处理，即连接关闭后会话即结束。
 	 */
 	public MqttServerCreator sessionExpiryIntervalSeconds(long sessionExpiryIntervalSeconds) {
 		this.sessionExpiryIntervalSeconds = sessionExpiryIntervalSeconds;
@@ -477,6 +505,14 @@ public class MqttServerCreator {
 	 */
 	public MqttServerCreator maxInflightPerSession(int maxInflightPerSession) {
 		this.maxInflightPerSession = maxInflightPerSession;
+		return this;
+	}
+
+	/**
+	 * 每客户端在线积压（待发送队列）上限，&lt;= 0 表示不限制，默认 1000。
+	 */
+	public MqttServerCreator maxPublishBacklogSize(int maxPublishBacklogSize) {
+		this.maxPublishBacklogSize = maxPublishBacklogSize;
 		return this;
 	}
 
@@ -506,6 +542,10 @@ public class MqttServerCreator {
 
 	public int getMaxInflightPerSession() {
 		return maxInflightPerSession;
+	}
+
+	public int getMaxPublishBacklogSize() {
+		return maxPublishBacklogSize;
 	}
 
 	public IMqttSessionListener getSessionListener() {
@@ -816,14 +856,18 @@ public class MqttServerCreator {
 			this.sessionManager = new InMemoryMqttSessionManager(
 				this.maxOfflineQueueSize,
 				this.offlineMessageTtlSeconds * 1000L,
-				this.maxInflightPerSession
+				this.maxInflightPerSession,
+				this.maxPublishBacklogSize
 			);
 		}
-		if (this.messageStore == null) {
-			this.messageStore = new InMemoryMqttMessageStore();
+		// 消息存储：统一走 getOrCreateMessageStore，集群模式在 build 之前已包装过
+		getOrCreateMessageStore();
+		// taskService：会话过期、遗嘱延迟都要靠它真正到期触发，必须早于两个调度器创建
+		if (this.taskService == null) {
+			this.taskService = new DefaultTimerTaskService(200L, 60);
 		}
 		if (this.willDelayScheduler == null) {
-			this.willDelayScheduler = new WillDelayScheduler();
+			this.willDelayScheduler = new WillDelayScheduler(this.taskService);
 		}
 		if (this.connectStatusListener == null) {
 			this.connectStatusListener = new DefaultMqttConnectStatusListener();
@@ -840,10 +884,6 @@ public class MqttServerCreator {
 		if (this.mqttExecutor == null) {
 			this.mqttExecutor = ThreadUtils.getBizExecutor(ThreadUtils.MAX_POOL_SIZE_FOR_TIO);
 		}
-		// taskService
-		if (this.taskService == null) {
-			this.taskService = new DefaultTimerTaskService(200L, 60);
-		}
 		// 序列化
 		if (this.mqttSerializer == null) {
 			this.mqttSerializer = new MqttJsonSerializer();
@@ -854,7 +894,7 @@ public class MqttServerCreator {
 		}
 		// PR9：初始化 Session Expire Scheduler（不依赖 mqttServer，注入操作延迟到 build 末尾）
 		if (this.sessionExpireScheduler == null) {
-			this.sessionExpireScheduler = new SessionExpireScheduler(this.sessionManager);
+			this.sessionExpireScheduler = new SessionExpireScheduler(this.sessionManager, this.taskService);
 		}
 		// AckService
 		DefaultMqttServerProcessor serverProcessor = new DefaultMqttServerProcessor(this, this.taskService, mqttExecutor);

@@ -91,15 +91,25 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 	 * 每会话在途消息上限，&lt;= 0 表示不限制
 	 */
 	private final int maxInflightPerSession;
+	/**
+	 * 每客户端在线积压（待发送队列）上限，&lt;= 0 表示不限制
+	 */
+	private final int maxPublishBacklogSize;
 
 	public InMemoryMqttSessionManager() {
 		this(1000, 0L, 0);
 	}
 
 	public InMemoryMqttSessionManager(int maxOfflineQueueSize, long offlineMessageTtlMillis, int maxInflightPerSession) {
+		this(maxOfflineQueueSize, offlineMessageTtlMillis, maxInflightPerSession, 1000);
+	}
+
+	public InMemoryMqttSessionManager(int maxOfflineQueueSize, long offlineMessageTtlMillis, int maxInflightPerSession,
+									  int maxPublishBacklogSize) {
 		this.maxOfflineQueueSize = maxOfflineQueueSize;
 		this.offlineMessageTtlMillis = offlineMessageTtlMillis;
 		this.maxInflightPerSession = maxInflightPerSession;
+		this.maxPublishBacklogSize = maxPublishBacklogSize;
 	}
 
 	@Override
@@ -165,13 +175,34 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 			if (pending == null) {
 				pending = new ConcurrentHashMap<>(16);
 			}
-			if (pending.size() < receiveMaximum) {
+			MqttPendingPublish exist = pending.get(messageId);
+			if (exist != null && exist.isQuotaOccupied()) {
+				// 已在当前连接上发出并占用额度
+				added.set(true);
+				return pending;
+			}
+			// 额度按"当前连接已发出、尚未确认"的记录计算
+			if (countQuotaOccupied(pending) < receiveMaximum) {
 				pending.put(messageId, pendingPublish);
+				pendingPublish.occupyQuota();
 				added.set(true);
 			}
 			return pending;
 		});
 		return added.get();
+	}
+
+	/**
+	 * 统计已占用本连接下行额度的在途记录数。
+	 */
+	private static int countQuotaOccupied(Map<Integer, MqttPendingPublish> pending) {
+		int count = 0;
+		for (MqttPendingPublish pendingPublish : pending.values()) {
+			if (pendingPublish != null && pendingPublish.isQuotaOccupied()) {
+				count++;
+			}
+		}
+		return count;
 	}
 
 	@Override
@@ -228,6 +259,18 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 		java.util.concurrent.ConcurrentLinkedQueue<org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry> queue =
 			pendingPublishBacklogStore.computeIfAbsent(clientId, key -> new java.util.concurrent.ConcurrentLinkedQueue<>());
 		queue.offer(entry);
+	}
+
+	@Override
+	public boolean tryAddPendingPublishBacklog(String clientId, org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry entry) {
+		java.util.concurrent.ConcurrentLinkedQueue<org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry> queue =
+			pendingPublishBacklogStore.computeIfAbsent(clientId, key -> new java.util.concurrent.ConcurrentLinkedQueue<>());
+		// 积压上限：慢接收端不能把服务端内存撑爆，满额时明确拒绝而不是无限堆积
+		if (maxPublishBacklogSize > 0 && queue.size() >= maxPublishBacklogSize) {
+			return false;
+		}
+		queue.offer(entry);
+		return true;
 	}
 
 	@Override
@@ -289,6 +332,28 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 	public int getPendingPublishCount(String clientId) {
 		Map<Integer, MqttPendingPublish> data = pendingPublishStore.get(clientId);
 		return data == null ? 0 : data.size();
+	}
+
+	@Override
+	public int getPendingPublishQuotaCount(String clientId) {
+		Map<Integer, MqttPendingPublish> data = pendingPublishStore.get(clientId);
+		if (data == null || data.isEmpty()) {
+			return 0;
+		}
+		return countQuotaOccupied(data);
+	}
+
+	@Override
+	public void resetPendingPublishQuota(String clientId) {
+		Map<Integer, MqttPendingPublish> data = pendingPublishStore.get(clientId);
+		if (data == null || data.isEmpty()) {
+			return;
+		}
+		for (MqttPendingPublish pendingPublish : data.values()) {
+			if (pendingPublish != null) {
+				pendingPublish.resetResumeState();
+			}
+		}
 	}
 
 	@Override

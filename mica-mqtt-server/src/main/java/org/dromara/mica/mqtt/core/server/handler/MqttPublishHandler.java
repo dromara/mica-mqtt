@@ -44,7 +44,11 @@ import org.dromara.mica.mqtt.core.util.TopicUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * PUBLISH 消息处理器。
@@ -53,10 +57,19 @@ import java.util.concurrent.ExecutorService;
  */
 public class MqttPublishHandler extends AbstractMqttMessageHandler {
 	private static final Logger logger = LoggerFactory.getLogger(MqttPublishHandler.class);
+	/**
+	 * 发布串行槽位数量：同一来源的发布必须按发布顺序进入投递，
+	 * 不同来源互不阻塞（按来源散列到固定数量的串行槽位）。
+	 */
+	private static final int PUBLISH_ORDER_STRIPES = 32;
 
 	private final IMqttServerPublishPermission publishPermission;
 	private final IMqttSessionManager sessionManager;
 	private final IMqttPublishPipeline publishPipeline;
+	/**
+	 * 发布串行槽位：保证同一来源的相邻消息按顺序投递（spec 4.6 消息顺序）。
+	 */
+	private final Executor[] publishOrderExecutors;
 
 	public MqttPublishHandler(MqttServerCreator serverCreator,
 						  ExecutorService executor,
@@ -65,6 +78,11 @@ public class MqttPublishHandler extends AbstractMqttMessageHandler {
 		this.publishPermission = serverCreator.getPublishPermission();
 		this.sessionManager = serverCreator.getSessionManager();
 		this.publishPipeline = serverCreator.getPublishPipeline();
+		int stripes = Math.max(4, Math.min(PUBLISH_ORDER_STRIPES, Runtime.getRuntime().availableProcessors() * 4));
+		this.publishOrderExecutors = new Executor[stripes];
+		for (int i = 0; i < stripes; i++) {
+			this.publishOrderExecutors[i] = new SerialExecutor(executor);
+		}
 	}
 
 	@Override
@@ -137,14 +155,14 @@ public class MqttPublishHandler extends AbstractMqttMessageHandler {
 			logger.debug("Publish - PubAck rejected clientId:{} topicName:{} packetId:{} result:{}", clientId, topicName, packetId, result);
 		} else if (MqttQoS.QOS2 == mqttQoS) {
 			MqttFixedHeader pubRecFixedHeader = new MqttFixedHeader(MqttMessageType.PUBREC, false, MqttQoS.QOS0, false, 0);
-			// QoS2 的拒绝在 PUBREC 阶段表达，客户端收到错误 reason code 后不应继续 PUBREL；
-			// 仍登记 pendingQos2Publish，避免严格实现的客户端补发 PUBREL 时找不到记录而误回 PUBCOMP PACKET_IDENTIFIER_NOT_FOUND。
+			// QoS2 的拒绝在 PUBREC 阶段表达，客户端收到错误 reason code 后不应继续 PUBREL。
+			// 被拒绝的消息不能登记到 pendingQos2Publish：登记后客户端补发 PUBREL 时，
+			// MqttPubRelHandler 会按 pending 记录投递业务消息，等于绕过发布鉴权。
+			// 这里只回 PUBREC，不登记在途记录；客户端若仍补发 PUBREL，
+			// 服务端按 spec 4.3.3 回 PUBCOMP PACKET_IDENTIFIER_NOT_FOUND，消息不会投递。
 			MqttPubReplyMessageVariableHeader pubRecVariableHeader = new MqttPubReplyMessageVariableHeader(
 				packetId, MqttPubRecReasonCode.NOT_AUTHORIZED.value(), MqttProperties.NO_PROPERTIES);
 			MqttMessage pubRecMessage = new MqttMessage(pubRecFixedHeader, pubRecVariableHeader);
-			MqttPendingQos2Publish pendingQos2Publish = new MqttPendingQos2Publish(message, pubRecMessage);
-			sessionManager.addPendingQos2Publish(clientId, packetId, pendingQos2Publish);
-			pendingQos2Publish.startPubRecRetransmitTimer(taskService, context);
 			boolean result = Tio.send(context, pubRecMessage);
 			logger.debug("Publish - PubRec rejected clientId:{} topicName:{} packetId:{} result:{}", clientId, topicName, packetId, result);
 		}
@@ -154,7 +172,9 @@ public class MqttPublishHandler extends AbstractMqttMessageHandler {
 										  String topicName, MqttPublishMessage publishMessage) {
 		PublishContext publishContext = buildPublishContext(context, clientId, mqttQoS, topicName, publishMessage);
 		if (publishContext != null) {
-			executor.execute(() -> {
+			// 按来源串行提交：同一发布者的相邻消息必须按顺序进入投递，
+			// 否则并行执行会让订阅者收到乱序的消息。
+			submitOrdered(clientId, () -> {
 				try {
 					publishPipeline.handle(publishContext);
 				} catch (Throwable e) {
@@ -173,6 +193,7 @@ public class MqttPublishHandler extends AbstractMqttMessageHandler {
 		byte[] payload = publishMessage.payload();
 		String username = context.getUserId();
 		String actualTopic = topicName;
+		int retainTtlSeconds = 0;
 		if (isRetain) {
 			IntPair<String> retainPair = TopicUtil.retainTopicName(topicName);
 			int timeOut = retainPair.getKey();
@@ -181,6 +202,8 @@ public class MqttPublishHandler extends AbstractMqttMessageHandler {
 				return null;
 			}
 			actualTopic = retainPair.getValue();
+			// 保留时长随上下文下发：后续再解析真实主题只会得到 0 秒
+			retainTtlSeconds = timeOut;
 		}
 		return PublishContext.builder()
 			.publishMessage(publishMessage)
@@ -198,7 +221,63 @@ public class MqttPublishHandler extends AbstractMqttMessageHandler {
 			.nodeName(serverCreator.getNodeName())
 			.timestamp(System.currentTimeMillis())
 			.publishReceivedAt(System.currentTimeMillis())
+			.retainTtlSeconds(retainTtlSeconds)
 			.build();
+	}
+
+	/**
+	 * 按发布来源把任务投递到对应的串行槽位。
+	 *
+	 * @param clientId 发布者 clientId
+	 * @param task     发布任务
+	 */
+	private void submitOrdered(String clientId, Runnable task) {
+		int hash = clientId == null ? 0 : clientId.hashCode() & 0x7fffffff;
+		publishOrderExecutors[hash % publishOrderExecutors.length].execute(task);
+	}
+
+	/**
+	 * 串行执行器：任务在共享线程池上串行执行，保证提交顺序即执行顺序。
+	 */
+	private static final class SerialExecutor implements Executor {
+		private final Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
+		private final Executor backend;
+		private final AtomicBoolean active = new AtomicBoolean(false);
+
+		SerialExecutor(Executor backend) {
+			this.backend = backend;
+		}
+
+		@Override
+		public void execute(Runnable command) {
+			tasks.offer(command);
+			if (active.compareAndSet(false, true)) {
+				scheduleNext();
+			}
+		}
+
+		private void scheduleNext() {
+			backend.execute(this::runNext);
+		}
+
+		private void runNext() {
+			for (;;) {
+				Runnable task = tasks.poll();
+				if (task == null) {
+					// 队列已空：交出执行权；期间新到的任务会重新激活本执行器
+					active.set(false);
+					if (tasks.isEmpty() || !active.compareAndSet(false, true)) {
+						return;
+					}
+					continue;
+				}
+				try {
+					task.run();
+				} catch (Throwable e) {
+					logger.error("Mqtt server publish task execute error.", e);
+				}
+			}
+		}
 	}
 
 	/**

@@ -81,7 +81,7 @@ public class MqttClientAioHandler implements TioClientHandler {
 				processor.processUnSubAck((MqttUnSubAckMessage) message);
 				break;
 			case PUBACK:
-				processor.processPubAck((MqttPubAckMessage) message);
+				processor.processPubAck(context, (MqttPubAckMessage) message);
 				break;
 			case PUBREC:
 				processor.processPubRec(context, message);
@@ -90,7 +90,7 @@ public class MqttClientAioHandler implements TioClientHandler {
 				processor.processPubRel(context, message);
 				break;
 			case PUBCOMP:
-				processor.processPubComp(message);
+				processor.processPubComp(context, message);
 				break;
 			case DISCONNECT:
 				processor.processDisconnect(context, message);

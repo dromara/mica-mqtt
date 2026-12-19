@@ -146,6 +146,23 @@ mvn clean deploy -P release
 - All extension points use JDK SPI (`META-INF/services`): `ActionFactory`, `RuleMatcherFactory`, `PayloadCodecFactory`, `RuleLoaderFactory`, `RuleStoreFactory`, `AlertNotifierFactory`
 - Design doc: `docs/todo/mqtt-broker-rules-engine.md` (implementation reality in its section 16)
 
+### Session Lifecycle & Timers
+
+- **会话保留期限按协议判定一次**（`MqttConnectHandler#bindSession`）：
+  - MQTT 3.1.1：`Clean Session = false` 即持久会话，保留时长取 `v311IdleSessionTimeoutSeconds`（0 = 永久保留）；
+  - MQTT 5.0：是否保留由 `Session Expiry Interval` 决定（0 或缺省 = 连接关闭即结束，`0xFFFFFFFF` = 永久，> 0 = 断开后保留该时长），`Clean Start` 只决定本次是否丢弃旧状态；`DISCONNECT` 可按 spec 3.14.2.2 更新该值。
+  - 判定结果落在 `MqttSessionState`：`persistent` 决定断开后删还是留，`sessionExpirySeconds` 只在 `persistent` 时有效（归一化后 0 = 不自动过期）。**不要再用"过期时长 > 0"反推是否持久** —— 永久会话的时长就是 0。
+- **定时任务必须挂上时间轮**：`SessionExpireScheduler`（会话过期）与 `WillDelayScheduler`（遗嘱延迟）都持有 `MqttServerCreator` 的 `TimerTaskService`，`schedule*` 时必须 `taskService.add(task)`；只把 `TimerTask` 存进 map 不会触发。
+- **Will Delay Interval 从断线时刻计时**：CONNECT 只登记时长（`WillDelayScheduler#prepare`），断开时才启动任务，取"延迟到期"与"会话结束"中较早者；客户端在延迟窗口内重连会撤销待发任务。
+
+### 客户端发送与恢复
+
+- **上行/下行额度是两笔独立账**：服务端侧 `MqttPendingPublish` 的 `quotaOccupied`/`resumed` 只统计"本连接已发出未确认"；客户端侧 `IMqttClientSession` 按 CONNACK 的 Receive Maximum 初始化额度，PUBACK/PUBCOMP/失败 PUBREC 各只释放一次。两侧会话恢复都需要先解除旧额度占用、再续发时重新占位。
+- **客户端恢复续传分支**：CONNACK `Session Present=1` 时 `DefaultMqttClientProcessor#resumePendingPublishes` 按原包号与 QoS 阶段续发（PUBREC 前发带 DUP 的 PUBLISH，PUBREC 后发 PUBREL）；`MqttPendingPublish` 的 `pubRelSent`/`pubRelMessage` 记录 QoS2 阶段。`Session Present=0` 时 `clearPendingPublishes()` 结束旧交换。
+- **`MqttPendingSubscription` 持可写副本**：重连补订阅确认前 `unSubscribe` 只标记取消，不改原始列表；SUBACK 原因码与请求按原序对齐，已取消项不得被迟到 SUBACK 复活。
+- **无参 `MqttClient#reconnect()` 用 `lastContext`**：`getContext()` 只返回仍活跃的通道，主动断开后为 null；`MqttClientAioListener#onAfterConnected` 记录最近上下文供重连复用。
+- **主题空层级表示为空串**：`TopicUtil.getTopicParts` 保留首尾与连续分隔符产生的空层级，`TrieTopicManager` 过滤器重建统一用 `+ "/"` 连接，不用 `"/"` 作标记。
+
 ### Design Patterns
 
 1. **Builder Pattern**: `MqttClient.create()`, `MqttServer.create()`, `MqttPublishMessage.builder()`

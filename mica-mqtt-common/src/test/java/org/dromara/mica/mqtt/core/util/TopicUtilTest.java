@@ -294,9 +294,10 @@ class TopicUtilTest {
 	@Test
 	void testGetTopicParts() {
 		// 测试 getTopicParts 方法
+		// 空层级（首尾、连续分隔符）都保留为独立的一层
 		String[] parts1 = TopicUtil.getTopicParts("/test/device001");
 		Assertions.assertEquals(3, parts1.length);
-		Assertions.assertEquals("/", parts1[0]);
+		Assertions.assertEquals("", parts1[0]);
 		Assertions.assertEquals("test", parts1[1]);
 		Assertions.assertEquals("device001", parts1[2]);
 
@@ -307,14 +308,15 @@ class TopicUtilTest {
 
 		String[] parts3 = TopicUtil.getTopicParts("/test/device001/");
 		Assertions.assertEquals(4, parts3.length);
-		Assertions.assertEquals("/", parts3[0]);
+		Assertions.assertEquals("", parts3[0]);
 		Assertions.assertEquals("test", parts3[1]);
 		Assertions.assertEquals("device001", parts3[2]);
-		Assertions.assertEquals("/", parts3[3]);
+		Assertions.assertEquals("", parts3[3]);
 
 		String[] parts4 = TopicUtil.getTopicParts("/");
-		Assertions.assertEquals(1, parts4.length);
-		Assertions.assertEquals("/", parts4[0]);
+		Assertions.assertEquals(2, parts4.length);
+		Assertions.assertEquals("", parts4[0]);
+		Assertions.assertEquals("", parts4[1]);
 
 		String[] parts5 = TopicUtil.getTopicParts("");
 		Assertions.assertEquals(0, parts5.length);
@@ -579,9 +581,9 @@ class TopicUtilTest {
 
 		String[] parts2 = TopicUtil.getTopicParts("//");
 		Assertions.assertEquals(3, parts2.length);
-		Assertions.assertEquals("/", parts2[0]);
+		Assertions.assertEquals("", parts2[0]);
 		Assertions.assertEquals("", parts2[1]);
-		Assertions.assertEquals("/", parts2[2]);
+		Assertions.assertEquals("", parts2[2]);
 
 		String[] parts3 = TopicUtil.getTopicParts("a/b/c/d/e/f/g/h/i/j");
 		Assertions.assertEquals(10, parts3.length);

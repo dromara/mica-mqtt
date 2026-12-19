@@ -91,6 +91,14 @@ public class PublishContext implements Serializable {
 	 * PUBLISH 消息到达 Broker 的时间 (ms)
 	 */
 	private final Long publishReceivedAt;
+	/**
+	 * 保留消息存储时长（秒），来自 {@code $retain/{ttl}/{topic}} 前缀。
+	 * <p>
+	 * 发布入口解析一次后直接带在上下文里，保留消息处理器不再重复解析主题
+	 * （重复解析真实主题会得到 0 秒，导致保留消息被当成常驻消息）。
+	 * 0 表示常驻保留。
+	 */
+	private final int retainTtlSeconds;
 
 	public PublishContext(MqttPublishMessage publishMessage,
 						  ChannelContext context,
@@ -107,6 +115,26 @@ public class PublishContext implements Serializable {
 						  String nodeName,
 						  long timestamp,
 						  Long publishReceivedAt) {
+		this(publishMessage, context, clientId, username, topic, qos, dup, retain, payload, messageId,
+			properties, peerHost, nodeName, timestamp, publishReceivedAt, 0);
+	}
+
+	public PublishContext(MqttPublishMessage publishMessage,
+						  ChannelContext context,
+						  String clientId,
+						  String username,
+						  String topic,
+						  MqttQoS qos,
+						  boolean dup,
+						  boolean retain,
+						  byte[] payload,
+						  Integer messageId,
+						  MqttProperties properties,
+						  String peerHost,
+						  String nodeName,
+						  long timestamp,
+						  Long publishReceivedAt,
+						  int retainTtlSeconds) {
 		this.publishMessage = publishMessage;
 		this.context = context;
 		this.clientId = clientId;
@@ -122,6 +150,7 @@ public class PublishContext implements Serializable {
 		this.nodeName = nodeName;
 		this.timestamp = timestamp;
 		this.publishReceivedAt = publishReceivedAt;
+		this.retainTtlSeconds = retainTtlSeconds;
 	}
 
 	public static Builder builder() {
@@ -189,6 +218,13 @@ public class PublishContext implements Serializable {
 	}
 
 	/**
+	 * 保留消息存储时长（秒），0 表示常驻保留。
+	 */
+	public int getRetainTtlSeconds() {
+		return retainTtlSeconds;
+	}
+
+	/**
 	 * Builder
 	 */
 	public static class Builder {
@@ -207,6 +243,7 @@ public class PublishContext implements Serializable {
 		private String nodeName;
 		private long timestamp;
 		private Long publishReceivedAt;
+		private int retainTtlSeconds;
 
 		public Builder publishMessage(MqttPublishMessage publishMessage) {
 			this.publishMessage = publishMessage;
@@ -283,10 +320,16 @@ public class PublishContext implements Serializable {
 			return this;
 		}
 
+		public Builder retainTtlSeconds(int retainTtlSeconds) {
+			this.retainTtlSeconds = retainTtlSeconds;
+			return this;
+		}
+
 		public PublishContext build() {
 			return new PublishContext(
 				publishMessage, context, clientId, username, topic, qos, dup, retain,
-				payload, messageId, properties, peerHost, nodeName, timestamp, publishReceivedAt
+				payload, messageId, properties, peerHost, nodeName, timestamp, publishReceivedAt,
+				retainTtlSeconds
 			);
 		}
 	}

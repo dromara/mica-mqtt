@@ -146,6 +146,9 @@ public interface IMqttSessionManager {
 
 	/**
 	 * 在客户端 Receive Maximum 范围内原子地添加发布过程存储。
+	 * <p>
+	 * 额度按"当前连接已发出、尚未收到终态确认"的记录计算（{@link #getPendingPublishQuotaCount(String)}），
+	 * 会话恢复时旧连接的在途记录不计入本连接额度。
 	 *
 	 * @param clientId       clientId
 	 * @param messageId      messageId
@@ -155,10 +158,19 @@ public interface IMqttSessionManager {
 	default boolean tryAddPendingPublish(String clientId, int messageId, MqttPendingPublish pendingPublish) {
 		synchronized (this) {
 			int receiveMaximum = getClientReceiveMaximum(clientId);
-			if (receiveMaximum < 1 || getPendingPublishCount(clientId) >= receiveMaximum) {
+			if (receiveMaximum < 1) {
+				return false;
+			}
+			MqttPendingPublish exist = getPendingPublish(clientId, messageId);
+			if (exist != null && exist.isQuotaOccupied()) {
+				// 已经在本连接上发出并占用额度，无需重复占用
+				return true;
+			}
+			if (getPendingPublishQuotaCount(clientId) >= receiveMaximum) {
 				return false;
 			}
 			addPendingPublish(clientId, messageId, pendingPublish);
+			pendingPublish.occupyQuota();
 			return true;
 		}
 	}
@@ -198,6 +210,22 @@ public interface IMqttSessionManager {
 	 */
 	default void addPendingPublishBacklog(String clientId, org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry entry) {
 		// 默认 no-op：自定义 SessionManager 升级后才有意义，InMemoryMqttSessionManager 已重写
+	}
+
+	/**
+	 * 在容量允许时把 PUBLISH 加入客户端维度的"待发送"队列。
+	 * <p>
+	 * 与 {@link #addPendingPublishBacklog(String, org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry)}
+	 * 的区别是返回是否入队成功：积压队列有上限，满额时返回 {@code false}，
+	 * 调用方据此给出可观测的拒绝结果，而不是让队列无限增长。
+	 *
+	 * @param clientId clientId
+	 * @param entry    待发送快照
+	 * @return 入队成功返回 {@code true}，队列已满返回 {@code false}
+	 */
+	default boolean tryAddPendingPublishBacklog(String clientId, org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry entry) {
+		addPendingPublishBacklog(clientId, entry);
+		return true;
 	}
 
 	/**
@@ -276,6 +304,31 @@ public interface IMqttSessionManager {
 	 */
 	default int getPendingPublishCount(String clientId) {
 		return 0;
+	}
+
+	/**
+	 * 获取客户端当前连接占用的下行额度数（Receive Maximum 口径）。
+	 * <p>
+	 * 与 {@link #getPendingPublishCount(String)} 的区别：后者统计全部在途记录，
+	 * 本方法只统计"已在当前连接上发出、尚未收到终态确认"的记录。
+	 * 会话恢复时旧连接的在途记录要先 {@link #resetPendingPublishQuota(String)} 解除占用，
+	 * 保证恢复与实时投递共用本连接同一份额度。
+	 *
+	 * @param clientId clientId
+	 * @return 已占用额度数
+	 */
+	default int getPendingPublishQuotaCount(String clientId) {
+		return getPendingPublishCount(clientId);
+	}
+
+	/**
+	 * 解除该客户端全部在途记录的下行额度占用（会话恢复时调用）。
+	 * <p>
+	 * 恢复后旧记录要按新连接的 Receive Maximum 重新取得额度才能续发。
+	 *
+	 * @param clientId clientId
+	 */
+	default void resetPendingPublishQuota(String clientId) {
 	}
 
 	// ----------------- PR9（P2.8）Session Expiry Interval -----------------

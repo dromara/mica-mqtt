@@ -59,7 +59,7 @@ public class MqttClientConnectTestProcessor implements IMqttClientProcessor {
 	}
 
 	@Override
-	public void processPubAck(MqttPubAckMessage message) {
+	public void processPubAck(ChannelContext context, MqttPubAckMessage message) {
 
 	}
 
@@ -74,7 +74,7 @@ public class MqttClientConnectTestProcessor implements IMqttClientProcessor {
 	}
 
 	@Override
-	public void processPubComp(MqttMessage message) {
+	public void processPubComp(ChannelContext context, MqttMessage message) {
 
 	}
 

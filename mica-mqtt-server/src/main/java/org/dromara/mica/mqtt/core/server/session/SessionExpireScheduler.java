@@ -17,6 +17,7 @@
 package org.dromara.mica.mqtt.core.server.session;
 
 import net.dreamlu.mica.net.utils.timer.TimerTask;
+import net.dreamlu.mica.net.utils.timer.TimerTaskService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,9 +43,21 @@ public class SessionExpireScheduler {
 	private static final Logger logger = LoggerFactory.getLogger(SessionExpireScheduler.class);
 	private final ConcurrentMap<String, TimerTask> tasks = new ConcurrentHashMap<>();
 	private final IMqttSessionManager sessionManager;
+	/**
+	 * 时间轮：任务必须真正提交到这里才会到期执行。
+	 * <p>
+	 * 之前只把 {@link TimerTask} 存进 {@link #tasks}，没有提交给任何
+	 * {@link TimerTaskService}，导致会话永不过期（只存不调度）。
+	 */
+	private final TimerTaskService taskService;
 
 	public SessionExpireScheduler(IMqttSessionManager sessionManager) {
+		this(sessionManager, null);
+	}
+
+	public SessionExpireScheduler(IMqttSessionManager sessionManager, TimerTaskService taskService) {
 		this.sessionManager = sessionManager;
+		this.taskService = taskService;
 	}
 
 	/**
@@ -74,6 +87,12 @@ public class SessionExpireScheduler {
 		};
 		holder[0] = task;
 		tasks.put(clientId, task);
+		// 提交给运行中的时间轮，否则任务永远不会到期
+		if (taskService != null) {
+			taskService.add(task);
+		} else {
+			logger.warn("Session expire task not scheduled - clientId:{} no TimerTaskService bound.", clientId);
+		}
 		return task;
 	}
 

@@ -49,6 +49,7 @@ import org.dromara.mica.mqtt.core.server.func.MqttFunctionManager;
 import org.dromara.mica.mqtt.core.server.func.MqttFunctionMessageListener;
 import org.dromara.mica.mqtt.core.server.session.IMqttSessionManager;
 import org.dromara.mica.mqtt.core.server.session.InMemoryMqttSessionManager;
+import org.dromara.mica.mqtt.core.server.store.IMqttMessageStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -480,15 +481,14 @@ public class MqttClusterBrokerCreator {
 			);
 		}
 
-		if (serverCreator.getMessageStore() != null) {
-			ClusterMqttMessageStore clusterMessageStore = new ClusterMqttMessageStore(
-				serverCreator.getMessageStore(), clusterManager
-			);
-			if (clusterStorage != null) {
-				clusterMessageStore.setRetainIndex(clusterStorage.getRetainIndex());
-			}
-			serverCreator.messageStore(clusterMessageStore);
+		// 消息存储必须在这里包装：默认的内存实现在 build 阶段才创建，
+		// 只包装已存在的存储会让「默认组」不参与集群复制（保留消息与遗嘱只留在本节点）。
+		IMqttMessageStore messageStore = serverCreator.getOrCreateMessageStore();
+		ClusterMqttMessageStore clusterMessageStore = new ClusterMqttMessageStore(messageStore, clusterManager);
+		if (clusterStorage != null) {
+			clusterMessageStore.setRetainIndex(clusterStorage.getRetainIndex());
 		}
+		serverCreator.messageStore(clusterMessageStore);
 
 		ClusterMqttConnectStatusListener clusterConnectStatusListener = new ClusterMqttConnectStatusListener(
 			serverCreator.getConnectStatusListener(), clusterManager

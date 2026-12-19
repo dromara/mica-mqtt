@@ -16,6 +16,7 @@
 
 package org.dromara.mica.mqtt.core.server.test;
 
+import net.dreamlu.mica.net.utils.timer.DefaultTimerTaskService;
 import org.dromara.mica.mqtt.core.server.session.InMemoryMqttSessionManager;
 import org.dromara.mica.mqtt.core.server.session.SessionExpireScheduler;
 import org.junit.jupiter.api.Test;
@@ -193,6 +194,33 @@ class SessionExpireSchedulerTest {
 		sessionManager.bindSession("client1", "ctx-1", false, true, 0);
 		sessionManager.markSessionExpiry("client1");
 		assertFalse(sessionManager.isSessionPendingExpiry("client1"));
+	}
+
+	/**
+	 * 回归：调度器必须把任务提交给运行中的时间轮，否则会话永不过期（只存不调度）。
+	 */
+	@Test
+	@Timeout(value = 10, unit = TimeUnit.SECONDS)
+	void testExpireTaskFiresWithRunningTimerService() throws InterruptedException {
+		InMemoryMqttSessionManager sessionManager = new InMemoryMqttSessionManager();
+		DefaultTimerTaskService timerTaskService = new DefaultTimerTaskService();
+		timerTaskService.start();
+		try {
+			SessionExpireScheduler scheduler = new SessionExpireScheduler(sessionManager, timerTaskService);
+			// 模拟持久会话断开：标记待过期并调度 1 秒后回收
+			sessionManager.bindSession("client1", "ctx-1", false, true, 1);
+			sessionManager.markSessionExpiry("client1");
+			scheduler.scheduleExpire("client1", 1);
+
+			long deadline = System.currentTimeMillis() + 5000L;
+			while (System.currentTimeMillis() < deadline && sessionManager.hasSession("client1")) {
+				Thread.sleep(50L);
+			}
+			assertFalse(sessionManager.hasSession("client1"),
+				"expired session should be removed once the timer task fires");
+		} finally {
+			timerTaskService.stop();
+		}
 	}
 
 	@Test

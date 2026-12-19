@@ -140,11 +140,11 @@ class TrieTopicManagerTest {
 		Assertions.assertTrue(topicManager.addSubscribe(topicFilter, "client1", 1, true, true, 1));
 		Assertions.assertFalse(topicManager.addSubscribe(topicFilter, "client1", 2, false, false, 2));
 
-		// 合并语义：QoS 取 max、noLocal/retainAsPublished 取或、retainHandling 取 max
+		// 覆盖语义：同一 client 同一过滤器重复订阅，新选项整体覆盖旧选项（spec 3.8.4）
 		Subscribe subscription = topicManager.getSubscriptions("client1").get(0);
 		Assertions.assertEquals(2, subscription.getMqttQoS());
-		Assertions.assertTrue(subscription.isNoLocal());
-		Assertions.assertTrue(subscription.isRetainAsPublished());
+		Assertions.assertFalse(subscription.isNoLocal());
+		Assertions.assertFalse(subscription.isRetainAsPublished());
 		Assertions.assertEquals(2, subscription.getRetainHandling());
 	}
 

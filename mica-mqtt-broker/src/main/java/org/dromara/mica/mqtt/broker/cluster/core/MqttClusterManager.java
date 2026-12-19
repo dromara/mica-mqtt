@@ -1163,6 +1163,26 @@ public class MqttClusterManager {
 		}
 		installed.setOwnerNodeId(localNodeId);
 		clusterStorage.getSessionStore().save(clientId, installed);
+		// 客户端声明新建会话（Clean Start = 1）时，旧会话整体作废：
+		// 不恢复订阅、不重放在途消息（spec 3.1.2.11.2）
+		boolean cleanStart = sessionManager != null && sessionManager.isCleanStart(clientId);
+		if (cleanStart) {
+			clusterStorage.getSessionStore().delete(clientId);
+			if (sessionManager != null) {
+				// 新 owner 上只清掉旧会话遗留的在途消息，
+				// 不能动客户端刚建立的订阅（新会话刚订阅的主题会被误删）
+				sessionManager.discardInflight(clientId);
+			}
+			logger.info("[Cluster] Session takeover discarded (clean start): client={} from={}", clientId, sourceNode);
+			SessionMigratedNotifyMessage discardNotify = new SessionMigratedNotifyMessage();
+			discardNotify.setClientId(clientId);
+			discardNotify.setNewOwnerNodeId(localNodeId);
+			discardNotify.setPreviousOwnerNodeId(sourceNode);
+			discardNotify.setDiscardSession(true);
+			broadcast(discardNotify);
+			metrics.sessionTakeoverSucceededInc();
+			return;
+		}
 		if (sessionManager != null) {
 			sessionManager.restoreLocalSession(installed);
 			ChannelContext context = Tio.getByBsId(mqttServer.getServerConfig(), clientId);
@@ -1193,7 +1213,12 @@ public class MqttClusterManager {
 			return;
 		}
 		if (sessionManager != null) {
-			sessionManager.applySessionMigration(clientId, newOwner);
+			if (notify.isDiscardSession()) {
+				// 新建会话：各节点丢弃该客户端的订阅副本，不再当作远端路由转发
+				sessionManager.discardSessionCopies(clientId);
+			} else {
+				sessionManager.applySessionMigration(clientId, newOwner);
+			}
 		}
 		if (localNodeId.equals(notify.getPreviousOwnerNodeId())) {
 			takeoverGrants.remove(clientId);

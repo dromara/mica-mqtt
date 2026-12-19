@@ -318,7 +318,14 @@ public final class TopicUtil {
 	}
 
 	/**
-	 * 以 / 切分 topic，如果以 / 开头和 / 结尾会多一级，比 split 性能要好
+	 * 以 / 切分 topic，空层级（首尾、连续分隔符）都保留为独立的一层。
+	 * <p>
+	 * 例如：{@code /test/device} -&gt; {@code ["", "test", "device"]}，
+	 * {@code test/device/} -&gt; {@code ["test", "device", ""]}，
+	 * {@code /} -&gt; {@code ["", ""]}（两个空层级）。
+	 * <p>
+	 * 空层级必须保留：否则主题 {@code /} 只切出一层，
+	 * 前缀树查询与 {@link #match(String, String)} 会得到相反的匹配结果。
 	 *
 	 * @param topic topic
 	 * @return part 数组
@@ -328,31 +335,21 @@ public final class TopicUtil {
 		List<String> tokenList = new ArrayList<>(10);
 		char[] topicChars = topic.toCharArray();
 		int topicLength = topicChars.length;
-		int topicIdxEnd = topicLength - 1;
-		char ch;
+		if (topicLength == 0) {
+			// 空主题没有层级
+			return new String[0];
+		}
 		// 前一个位置
 		int prev = 0;
 		for (int i = 0; i < topicLength; i++) {
-			ch = topicChars[i];
-			if (MqttCodecUtil.TOPIC_LAYER == ch) {
-				// 如果 / 为起始和最后的位置，添加 / 进 topic part
-				if (i == 0) {
-					tokenList.add(TOPIC_LAYER);
-					prev++;
-				} else {
-					tokenList.add(new String(topicChars, prev, i - prev));
-					prev = i;
-					prev++;
-					if (i == topicIdxEnd) {
-						tokenList.add(TOPIC_LAYER);
-					}
-				}
-			} else {
-				if (i == topicIdxEnd) {
-					tokenList.add(new String(topicChars, prev, topicLength - prev));
-				}
+			if (MqttCodecUtil.TOPIC_LAYER == topicChars[i]) {
+				// 分隔符之间的内容就是一层，空内容（连续分隔符）同样保留
+				tokenList.add(new String(topicChars, prev, i - prev));
+				prev = i + 1;
 			}
 		}
+		// 最后一层（末尾分隔符之后为空时也是一层）
+		tokenList.add(new String(topicChars, prev, topicLength - prev));
 		return tokenList.toArray(new String[0]);
 	}
 

@@ -60,9 +60,10 @@ public interface IMqttClientProcessor {
 	/**
 	 * 处理服务端 publish 的 ack
 	 *
+	 * @param context ChannelContext
 	 * @param message MqttPubAckMessage
 	 */
-	void processPubAck(MqttPubAckMessage message);
+	void processPubAck(ChannelContext context, MqttPubAckMessage message);
 
 	/**
 	 * 处理服务端 publish rec
@@ -83,9 +84,10 @@ public interface IMqttClientProcessor {
 	/**
 	 * 处理服务端 publish comp
 	 *
+	 * @param context ChannelContext
 	 * @param message MqttPubAckMessage
 	 */
-	void processPubComp(MqttMessage message);
+	void processPubComp(ChannelContext context, MqttMessage message);
 
 	/**
 	 * 处理服务端发来的 DISCONNECT 报文。
