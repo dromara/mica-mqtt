@@ -226,7 +226,9 @@ public final class MqttServer {
 			logger.warn("Mqtt Topic:{} publish but clientId:{} not subscribed.", topic, clientId);
 			return false;
 		}
-		return publish(context, clientId, topic, payload, qos, subMqttQoS, retain, properties);
+		// 保留消息已在上方存储；这里是向已订阅客户端的实时转发，
+		// 按规范 3.3.1.3 下发 RETAIN=0（Retain As Published 仅适用于发布管线中的订阅级判定）
+		return publish(context, clientId, topic, payload, qos, subMqttQoS, false, properties);
 	}
 
 	/**
@@ -290,10 +292,37 @@ public final class MqttServer {
 				pendingPublish.startPublishRetransmissionTimer(taskService, context);
 			}
 		}
-		// 发送消息
-		boolean result = Tio.send(context, message);
+		// 发送消息：发送失败（含超出对端 Maximum Packet Size 的编码异常）时回滚在途登记，
+		// 释放 Receive Maximum 额度，避免失败记录永久占额、重传定时器成为孤儿
+		boolean result;
+		try {
+			result = Tio.send(context, message);
+		} catch (Throwable e) {
+			logger.error("MQTT Topic:{} qos:{} publish send error, rollback in-flight. clientId:{}", topic, qos, clientId, e);
+			rollbackPendingPublish(clientId, isHighLevelQoS ? messageId : -1);
+			return false;
+		}
+		if (!result) {
+			logger.warn("MQTT Topic:{} qos:{} publish send failed, rollback in-flight. clientId:{}", topic, qos, clientId);
+			rollbackPendingPublish(clientId, isHighLevelQoS ? messageId : -1);
+		}
 		logger.debug("MQTT Topic:{} qos:{} retain:{} publish clientId:{} result:{}", topic, qos, retain, clientId, result);
 		return result;
+	}
+
+	/**
+	 * 发送失败时回滚在途登记：停止重传定时器并移除记录、释放下行额度。
+	 */
+	private void rollbackPendingPublish(String clientId, int messageId) {
+		if (messageId < 0) {
+			return;
+		}
+		MqttPendingPublish pendingPublish = sessionManager.getPendingPublish(clientId, messageId);
+		sessionManager.removePendingPublish(clientId, messageId);
+		if (pendingPublish != null) {
+			pendingPublish.onPubAckReceived();
+			pendingPublish.onPubCompReceived();
+		}
 	}
 
 	/**
@@ -700,7 +729,9 @@ public final class MqttServer {
 		long receivedAt = publishReceivedAt == null ? timestamp : publishReceivedAt;
 		long elapsedSeconds = (System.currentTimeMillis() - receivedAt) / 1000;
 		// 检查消息过期
-		Integer expiryInterval = properties.getPropertyValue(MqttPropertyType.MESSAGE_EXPIRY_INTERVAL);
+		Integer expiryIntervalValue = properties.getPropertyValue(MqttPropertyType.MESSAGE_EXPIRY_INTERVAL);
+		// 属性按无符号 4 字节编解码：用无符号 long 解读，避免 >= 0x80000000 的值变负被误判为已过期
+		Long expiryInterval = expiryIntervalValue == null ? null : Integer.toUnsignedLong(expiryIntervalValue);
 		long remaining = -1;
 		if (expiryInterval != null) {
 			remaining = expiryInterval - elapsedSeconds;

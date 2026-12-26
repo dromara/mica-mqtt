@@ -164,6 +164,9 @@ public class H2InflightStore implements InflightStore {
 
 	@Override
 	public List<InflightEntry> listByClient(String clientId) {
+		// 先排空写队列：put/remove 是异步的，不排空会把刚登记的在途记录读丢（漏重放），
+		// 或把已 ACK 的记录读出来（重复投递）
+		drainWriterQueue();
 		engine.recordReadOperation();
 		String prefix = KEY_PREFIX + clientId + ":";
 		List<InflightEntry> result = new ArrayList<>();
@@ -188,6 +191,7 @@ public class H2InflightStore implements InflightStore {
 
 	@Override
 	public int removeExpired(long nowMs) {
+		drainWriterQueue();
 		engine.recordReadOperation();
 		List<String> toRemove = new ArrayList<>();
 		// Use prefix cursor to avoid scanning unrelated map entries.
@@ -208,11 +212,19 @@ public class H2InflightStore implements InflightStore {
 			}
 		}
 		if (!toRemove.isEmpty()) {
+			// 清理动作经单一写队列执行：若直接并发删除，可能与排队中的 put 乱序，
+			// 把刚写入的记录误删或复活过期记录
 			for (String key : toRemove) {
-				map.remove(key);
-				engine.recordWriteOperation();
+				asyncWriter.submit(() -> {
+					try {
+						map.remove(key);
+						engine.recordWriteOperation();
+						engine.commit();
+					} catch (Exception e) {
+						logger.error("[InflightStore] Failed to remove expired inflight record key={}", key, e);
+					}
+				});
 			}
-			engine.commit();
 			logger.debug("[InflightStore] Removed {} expired inflight records", toRemove.size());
 		}
 		return toRemove.size();
@@ -222,6 +234,21 @@ public class H2InflightStore implements InflightStore {
 	public long count() {
 		engine.recordReadOperation();
 		return map.sizeAsLong();
+	}
+
+	/**
+	 * Waits until all previously submitted async writes have completed, so that
+	 * direct reads on the MVMap see the latest data. Callers must never run on
+	 * the writer thread itself.
+	 */
+	private void drainWriterQueue() {
+		CountDownLatch latch = new CountDownLatch(1);
+		asyncWriter.submit(latch::countDown);
+		try {
+			latch.await();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
 	}
 
 	/**

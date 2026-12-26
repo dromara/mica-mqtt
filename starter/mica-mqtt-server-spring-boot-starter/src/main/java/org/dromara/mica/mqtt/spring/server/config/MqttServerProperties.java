@@ -92,7 +92,7 @@ public class MqttServerProperties {
 	 */
 	private Boolean mqueueStoreQos0;
 	/**
-	 * MQTT5 客户端未携带 Session Expiry Interval 时的默认会话过期时间（秒），默认：7200
+	 * MQTT5 客户端未携带 Session Expiry Interval 时的默认会话过期时间（秒），默认：0
 	 */
 	private Long sessionExpiryIntervalSeconds;
 	/**

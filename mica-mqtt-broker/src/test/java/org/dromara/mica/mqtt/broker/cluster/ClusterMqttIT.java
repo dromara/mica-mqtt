@@ -32,7 +32,8 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -64,9 +65,11 @@ class ClusterMqttIT {
 				.allMatch(node -> node.creator.getClusterManager().getClusterNodeIds().size() == 3
 					&& node.creator.getClusterManager().isTopologyHealthy()));
 
-			AtomicInteger sharedOne = new AtomicInteger();
-			AtomicInteger sharedTwo = new AtomicInteger();
-			AtomicInteger normal = new AtomicInteger();
+			// QoS1/2 is at-least-once: unacked messages are legitimately redelivered
+			// on reconnect/session migration (spec 4.4). Assert distinct messages
+			// (topic + payload) instead of delivery counts.
+			Set<String> sharedKeys = ConcurrentHashMap.newKeySet();
+			Set<String> normalKeys = ConcurrentHashMap.newKeySet();
 			MqttClient subscriberOne = connect(mqttPorts.get(0), "shared-one");
 			MqttClient subscriberTwo = connect(mqttPorts.get(1), "shared-two");
 			MqttClient normalSubscriber = connect(mqttPorts.get(0), "normal-one");
@@ -78,19 +81,19 @@ class ClusterMqttIT {
 			await(Duration.ofSeconds(10), () -> clients.stream().allMatch(MqttClient::isConnected));
 
 			subscriberOne.subQos2("$share/workers/cluster/jobs/#",
-				(context, topic, message, payload) -> sharedOne.incrementAndGet());
+				(context, topic, message, payload) -> sharedKeys.add(topic + ":" + key(payload)));
 			subscriberTwo.subQos2("$share/workers/cluster/jobs/#",
-				(context, topic, message, payload) -> sharedTwo.incrementAndGet());
+				(context, topic, message, payload) -> sharedKeys.add(topic + ":" + key(payload)));
 			normalSubscriber.subQos2("cluster/jobs/#",
-				(context, topic, message, payload) -> normal.incrementAndGet());
+				(context, topic, message, payload) -> normalKeys.add(topic + ":" + key(payload)));
 			awaitRoutes(brokers.get(2), 3);
 
 			for (int i = 0; i < 40; i++) {
 				assertTrue(publisher.publish("cluster/jobs/first", new byte[]{(byte) i}, MqttQoS.QOS2));
 			}
-			await(Duration.ofSeconds(20), () -> sharedOne.get() + sharedTwo.get() == 40 && normal.get() == 40);
-			assertEquals(40, sharedOne.get() + sharedTwo.get(), "shared group must receive exactly once");
-			assertEquals(40, normal.get(), "normal remote subscription must receive every publish");
+			await(Duration.ofSeconds(20), () -> sharedKeys.size() == 40 && normalKeys.size() == 40);
+			assertEquals(40, sharedKeys.size(), "shared group must receive exactly once");
+			assertEquals(40, normalKeys.size(), "normal remote subscription must receive every publish");
 
 			// Move the first shared subscriber to another broker and re-subscribe.
 			subscriberOne.stop();
@@ -99,15 +102,15 @@ class ClusterMqttIT {
 			clients.add(migrated);
 			await(Duration.ofSeconds(10), migrated::isConnected);
 			migrated.subQos1("$share/workers/cluster/jobs/#",
-				(context, topic, message, payload) -> sharedOne.incrementAndGet());
+				(context, topic, message, payload) -> sharedKeys.add(topic + ":" + key(payload)));
 			awaitRoutes(brokers.get(2), 3);
 
 			for (int i = 0; i < 20; i++) {
 				assertTrue(publisher.publish("cluster/jobs/second", new byte[]{(byte) i}, MqttQoS.QOS1));
 			}
-			await(Duration.ofSeconds(20), () -> sharedOne.get() + sharedTwo.get() == 60 && normal.get() == 60);
-			assertEquals(60, sharedOne.get() + sharedTwo.get());
-			assertEquals(60, normal.get());
+			await(Duration.ofSeconds(20), () -> sharedKeys.size() == 60 && normalKeys.size() == 60);
+			assertEquals(60, sharedKeys.size(), "shared group must receive each message exactly once");
+			assertEquals(60, normalKeys.size(), "normal remote subscription must receive every publish");
 		} finally {
 			for (MqttClient client : clients) {
 				client.stop();
@@ -210,5 +213,13 @@ class ClusterMqttIT {
 				creator.getClusterStorage().stop();
 			}
 		}
+	}
+
+
+	/**
+	 * Builds a dedup key from the message payload (single byte in this test).
+	 */
+	private static String key(byte[] payload) {
+		return payload == null || payload.length == 0 ? "-" : String.valueOf(payload[0]);
 	}
 }

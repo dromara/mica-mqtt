@@ -175,6 +175,7 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 			return false;
 		}
 		AtomicBoolean added = new AtomicBoolean();
+		List<Integer> evicted = new ArrayList<>();
 		pendingPublishStore.compute(clientId, (key, data) -> {
 			ConcurrentMap<Integer, MqttPendingPublish> pending = data;
 			if (pending == null) {
@@ -186,6 +187,16 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 				added.set(true);
 				return pending;
 			}
+			// 在途上限与 addPendingPublish 同步生效：溢出丢最旧的 packetId，
+			// 避免所有 2.x 发布路径都走本方法时绕过 maxInflightPerSession
+			while (maxInflightPerSession > 0 && pending.size() >= maxInflightPerSession) {
+				Integer oldest = pending.keySet().stream().min(Integer::compareTo).orElse(null);
+				if (oldest == null) {
+					break;
+				}
+				pending.remove(oldest);
+				evicted.add(oldest);
+			}
 			// 额度按"当前连接已发出、尚未确认"的记录计算
 			if (countQuotaOccupied(pending) < receiveMaximum) {
 				pending.put(messageId, pendingPublish);
@@ -194,6 +205,11 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 			}
 			return pending;
 		});
+		for (Integer oldest : evicted) {
+			clearPubRecReceived(clientId, oldest);
+			logger.warn("Mqtt inflight window full, oldest in-flight message dropped. clientId:{} packetId:{} maxInflightPerSession:{}",
+				clientId, oldest, maxInflightPerSession);
+		}
 		return added.get();
 	}
 

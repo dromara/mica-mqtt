@@ -101,8 +101,8 @@ public class SubscriptionForwardHandler implements MqttPublishPipelineHandler {
 		TioConfig tioConfig = context.getContext() != null
 			? context.getContext().getTioConfig() : mqttServer.getServerConfig();
 		String publisherClientId = context.getClientId();
-		try {
-			for (Subscribe subscribe : subscribeList) {
+		for (Subscribe subscribe : subscribeList) {
+			try {
 				String topic = context.getTopic();
 				String clientId = subscribe.getClientId();
 				// MQTT 5.0 No Local（规范 3.8.3.1）: 订阅者即发布者时跳过
@@ -123,9 +123,11 @@ public class SubscriptionForwardHandler implements MqttPublishPipelineHandler {
 					clientContext, properties, subscribe.getSubscriptionId());
 				mqttServer.publish(clientContext, clientId, topic, context.getPayload(),
 					context.getQos(), subscribe.getMqttQoS(), retain, effectiveProperties);
+			} catch (Throwable e) {
+				// 单个订阅者投递失败（如超出其 Maximum Packet Size 的编码异常）
+				// 不能中断循环，其余订阅者仍需正常投递
+				logger.error("Subscription forward error, clientId:{}", subscribe.getClientId(), e);
 			}
-		} catch (Throwable e) {
-			logger.error("Subscription forward error", e);
 		}
 	}
 

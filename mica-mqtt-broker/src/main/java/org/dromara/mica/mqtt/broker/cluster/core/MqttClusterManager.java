@@ -238,6 +238,8 @@ public class MqttClusterManager {
 		if (!config.isEnabled()) {
 			return;
 		}
+		// 记录启动时间：供 startupGrace 判断在启动宽限期内抑制冗余的全量状态拉取
+		clusterStartedAtMillis = System.currentTimeMillis();
 
 		ClusterConfig clusterConfig = new ClusterConfig(
 			config.getClusterHost(),

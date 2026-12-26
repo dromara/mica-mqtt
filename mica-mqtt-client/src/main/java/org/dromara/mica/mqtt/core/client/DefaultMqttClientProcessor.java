@@ -36,6 +36,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -222,8 +223,11 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 			// 如果是高版本的 qos
 			if (isHighLevelQoS) {
 				if (!clientSession.hasPublishQuota()) {
-					// 上行窗口已满，剩余消息重新排队
-					clientSession.addPendingPublishMessage(message);
+					// 上行窗口已满，剩余消息重新排队；队列也满时明确失败丢弃
+					if (!clientSession.addPendingPublishMessage(message)) {
+						logger.warn("MQTT pending publish queue full, message dropped, topic:{}",
+							message.variableHeader().topicName());
+					}
 					continue;
 				}
 				MqttPendingPublish pendingPublish = new MqttPendingPublish(message, qos);
@@ -255,30 +259,67 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 			return;
 		}
 		logger.info("MQTT resuming {} pending publish messages", pendingPublishes.size());
+		// 旧连接的在途记录统一复位为"待续发"：旧连接上已发出的事实随连接作废
+		for (MqttPendingPublish pendingPublish : pendingPublishes) {
+			pendingPublish.resetResumeState();
+		}
+		// 按原包号升序，保证续发顺序与原发送顺序一致
+		pendingPublishes.sort(Comparator.comparingInt(p -> p.getMessage().variableHeader().packetId()));
 		for (MqttPendingPublish pendingPublish : pendingPublishes) {
 			if (!clientSession.hasPublishQuota()) {
-				// 上行窗口已满，本次只续传能发出的部分，其余等额度释放后再续
+				// 上行窗口已满，本次只续传能发出的部分，其余等额度释放后由 drainPendingPublishes 回补
 				break;
 			}
-			MqttPublishMessage message = pendingPublish.getMessage();
-			int packetId = message.variableHeader().packetId();
-			if (pendingPublish.isPubRelSent()) {
-				// QoS 2 已经过 PUBREC，续发 PUBREL
-				MqttMessage pubRelMessage = pendingPublish.getPubRelMessage();
-				if (pubRelMessage == null) {
+			resumeOne(context, pendingPublish);
+		}
+	}
+
+	/**
+	 * 续传单条在途记录并标记已续发。
+	 */
+	private void resumeOne(ChannelContext context, MqttPendingPublish pendingPublish) {
+		MqttPublishMessage message = pendingPublish.getMessage();
+		int packetId = message.variableHeader().packetId();
+		if (pendingPublish.isPubRelSent()) {
+			// QoS 2 已经过 PUBREC，续发 PUBREL
+			MqttMessage pubRelMessage = pendingPublish.getPubRelMessage();
+			if (pubRelMessage == null) {
+				return;
+			}
+			boolean relResult = Tio.send(context, pubRelMessage);
+			logger.debug("MQTT resume PubRel packetId:{} result:{}", packetId, relResult);
+			pendingPublish.startPubRelRetransmissionTimer(taskService, context);
+		} else {
+			// 续发 PUBLISH，必须带 DUP 标识
+			message.fixedHeader().setDup(true);
+			boolean publishResult = Tio.send(context, message);
+			logger.debug("MQTT resume Publish packetId:{} result:{}", packetId, publishResult);
+			pendingPublish.startPublishRetransmissionTimer(taskService, context);
+		}
+		pendingPublish.markResumed();
+	}
+
+	/**
+	 * ACK 释放额度后的统一排空：先回补上次因额度不足未续传的在途记录（按包号升序），
+	 * 再冲刷待发队列。只冲刷队列会让额度不足时跳过的在途记录永久滞留。
+	 *
+	 * @param context ChannelContext
+	 */
+	private void drainPendingPublishes(ChannelContext context) {
+		List<MqttPendingPublish> pendingPublishes = clientSession.getPendingPublishes();
+		if (!pendingPublishes.isEmpty()) {
+			pendingPublishes.sort(Comparator.comparingInt(p -> p.getMessage().variableHeader().packetId()));
+			for (MqttPendingPublish pendingPublish : pendingPublishes) {
+				if (pendingPublish.isResumed()) {
 					continue;
 				}
-				boolean relResult = Tio.send(context, pubRelMessage);
-				logger.debug("MQTT resume PubRel packetId:{} result:{}", packetId, relResult);
-				pendingPublish.startPubRelRetransmissionTimer(taskService, context);
-			} else {
-				// 续发 PUBLISH，必须带 DUP 标识
-				message.fixedHeader().setDup(true);
-				boolean publishResult = Tio.send(context, message);
-				logger.debug("MQTT resume Publish packetId:{} result:{}", packetId, publishResult);
-				pendingPublish.startPublishRetransmissionTimer(taskService, context);
+				if (!clientSession.hasPublishQuota()) {
+					break;
+				}
+				resumeOne(context, pendingPublish);
 			}
 		}
+		flushPendingPublishMessages(context);
 	}
 
 	@Override
@@ -309,7 +350,13 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 			}
 		} else {
 			// MQTT 5.0 要求 Broker 对批量订阅中的每个主题返回独立的 reason code（原因码），与订阅请求中的主题顺序一一对应
-			for (int i = 0; i < subscriptionList.size(); i++) {
+			// 防御性边界检查：报文不合规（reasonCode 少于请求主题数）时不能越界，缺失项按失败处理
+			int size = Math.min(subscriptionList.size(), reasonCodeListSize);
+			if (reasonCodeListSize < subscriptionList.size()) {
+				logger.error("MqttClient SubAck reasonCode size:{} < requested:{}, treat missing as failure packetId:{}",
+					reasonCodeListSize, subscriptionList.size(), packetId);
+			}
+			for (int i = 0; i < size; i++) {
 				MqttClientSubscription subscription = subscriptionList.get(i);
 				String topicFilter = subscription.getTopicFilter();
 				Short reasonCode = reasonCodeList.get(i);
@@ -426,8 +473,8 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 		}
 		pendingPublish.onPubAckReceived();
 		clientSession.removePendingPublish(packetId);
-		// 额度释放，冲刷待发队列
-		flushPendingPublishMessages(context);
+		// 额度释放：先回补未续传的在途记录，再冲刷待发队列
+		drainPendingPublishes(context);
 	}
 
 	@Override
@@ -446,8 +493,8 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 			clientSession.removePendingPublish(packetId);
 			logger.error("MqttClient PubRec failed packetId:{} reasonCode:0x{}", packetId,
 				String.format("%02X", reasonCode & 0xFF));
-			// 释放额度后冲刷待发队列
-			flushPendingPublishMessages(context);
+			// 额度释放：先回补未续传的在途记录，再冲刷待发队列
+			drainPendingPublishes(context);
 			return;
 		}
 		pendingPublish.onPubAckReceived();
@@ -521,8 +568,8 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 		}
 		pendingPublish.onPubCompReceived();
 		clientSession.removePendingPublish(packetId);
-		// 额度释放，冲刷待发队列
-		flushPendingPublishMessages(context);
+		// 额度释放：先回补未续传的在途记录，再冲刷待发队列
+		drainPendingPublishes(context);
 	}
 
 	@Override

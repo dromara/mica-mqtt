@@ -109,13 +109,11 @@ public class MqttServerAioListener extends DefaultTioServerListener {
 		ChannelContext.CloseCode closeCode = context.getCloseCode();
 		if (closeCode != ChannelContext.CloseCode.KICK_EACH_OTHER
 			&& sessionManager.isSessionOwner(clientId, context.getId())) {
-			if (sessionManager.isPersistentSession(clientId)) {
-				// 持久会话：只停掉持有已关闭连接的重传定时器，保留在途消息等重连重发
-				stopRetransmission(clientId);
-				cleanSession(clientId);
-			} else {
-				cleanSession(clientId);
-			}
+			// 先停重传定时器再清理会话：此前非持久会话直接 remove 记录，
+			// 定时器成了孤儿，会继续向已关闭的连接重传；持久会话只停定时器、
+			// 保留在途消息等重连重发。互踢场景不动会话：在途记录归新连接所有。
+			stopRetransmission(clientId);
+			cleanSession(clientId);
 		}
 		// 6. 下线事件
 		notify(context, clientId, remark);

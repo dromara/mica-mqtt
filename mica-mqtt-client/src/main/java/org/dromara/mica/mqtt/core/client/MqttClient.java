@@ -96,6 +96,11 @@ public final class MqttClient implements IMqttClient {
 		this.config = config;
 		this.clientTioConfig = tioClient.getClientConfig();
 		this.taskService = config.getTaskService();
+		// 自建的默认时间轮必须显式启动：未启动时 add() 只登记任务、不入时间轮，
+		// 所有重传定时器（PUBLISH/PUBREL/SUBSCRIBE 等）都会静默失效
+		if (config.isTaskServiceOwned()) {
+			this.taskService.start();
+		}
 		this.mqttExecutor = config.getMqttExecutor();
 		this.clientSession = config.getClientSession();
 		this.mqttSerializer = config.getMqttSerializer();
@@ -438,12 +443,12 @@ public final class MqttClient implements IMqttClient {
 				.build();
 			// 只有开启待发送队列功能时才添加消息到队列
 			if (config.isPendingPublishQueueEnabled()) {
-				clientSession.addPendingPublishMessage(message);
+				boolean queued = clientSession.addPendingPublishMessage(message);
 				int queueSize = clientSession.getPendingPublishMessageCount();
 				if (queueSize > 0) {
 					logger.warn("MQTT 尚未连接成功, 消息添加到待发布队列, 队列大小:{}", queueSize);
 				}
-				return true;
+				return queued;
 			} else {
 				logger.warn("MQTT 尚未连接成功, 待发送消息队列未开启, 消息被丢弃, topic:{}", topic);
 				return false;
@@ -457,15 +462,19 @@ public final class MqttClient implements IMqttClient {
 				MqttPublishMessage queuedMessage = builder
 					.messageId(messageId)
 					.build();
-				clientSession.addPendingPublishMessage(queuedMessage);
+				boolean queued = clientSession.addPendingPublishMessage(queuedMessage);
 				logger.warn("MQTT 上行窗口已满, 消息进入待发布队列, topic:{}", topic);
-				return true;
+				return queued;
 			}
 			logger.warn("MQTT 上行窗口已满, 待发送消息队列未开启, 消息被丢弃, topic:{}", topic);
 			return false;
 		}
 		// MQTT 5 Topic Alias 只能在 CONNACK 成功后按服务端宣告的上限应用。
-		applyTopicAlias(builder);
+		// QoS1/2 报文会进入在途表并在重连后按原报文续发，而 Topic Alias 只在当前连接内
+		// 有效——续发携带新连接未映射的空 topic 会被服务端拒绝，因此只对 QoS0 应用。
+		if (!isHighLevelQoS) {
+			applyTopicAlias(builder);
+		}
 		MqttPublishMessage message = builder
 			.messageId(messageId)
 			.build();
@@ -681,6 +690,10 @@ public final class MqttClient implements IMqttClient {
 		logger.info("MqttClient stop result:{}", result);
 		// 4. 清理 session
 		this.clientSession.clean();
+		// 自建的时间轮随客户端一起停止（外部传入的共享实例不关）
+		if (config.isTaskServiceOwned()) {
+			this.taskService.stop();
+		}
 		return result;
 	}
 
@@ -822,7 +835,7 @@ public final class MqttClient implements IMqttClient {
 	 * </ol>
 	 *
 	 * @param properties 原始 properties
-	 * @return 处理后的 properties（永远非空；可能与入参同一对象）
+	 * @return 处理后的 properties（MQTT 5 时返回新拷贝，其它版本原样返回）
 	 */
 	private MqttProperties applySubscriptionIdentifier(MqttProperties properties) {
 		// 仅当协议版本为 MQTT 5 时启用
@@ -830,7 +843,12 @@ public final class MqttClient implements IMqttClient {
 		if (version != MqttVersion.MQTT_5) {
 			return properties == null ? MqttProperties.NO_PROPERTIES : properties;
 		}
-		MqttProperties out = properties == null ? new MqttProperties() : properties;
+		// 拷贝后再追加自动分配的 id：入参可能是不可变的 NO_PROPERTIES，
+		// 且复用同一 properties 对象的多次 subscribe() 会共用首次分配的 id
+		MqttProperties out = new MqttProperties();
+		if (properties != null && properties != MqttProperties.NO_PROPERTIES) {
+			properties.listAll().forEach(out::add);
+		}
 		Integer existing = out.getPropertyValue(MqttPropertyType.SUBSCRIPTION_IDENTIFIER);
 		if (existing == null && config.isSubscriptionIdentifiersAvailable()) {
 			int newId = subscriptionIdManager.nextId();

@@ -50,7 +50,7 @@ class MqttSubscribeHandlerTest {
 		MqttServerProperties serverProperties = new MqttServerProperties()
 			.subscriptionIdentifierAvailable(false);
 		Assertions.assertEquals(MqttSubAckReasonCode.SUBSCRIPTION_IDENTIFIERS_NOT_SUPPORTED,
-			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "test/topic", 7, true));
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "test/topic", 7, true, false));
 	}
 
 	@Test
@@ -58,9 +58,21 @@ class MqttSubscribeHandlerTest {
 		MqttServerProperties serverProperties = new MqttServerProperties()
 			.sharedSubscriptionAvailable(false);
 		Assertions.assertEquals(MqttSubAckReasonCode.SHARED_SUBSCRIPTIONS_NOT_SUPPORTED,
-			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/group/test/topic", 0, true));
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/group/test/topic", 0, true, false));
 		Assertions.assertEquals(MqttSubAckReasonCode.SHARED_SUBSCRIPTIONS_NOT_SUPPORTED,
-			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$queue/test/topic", 0, true));
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$queue/test/topic", 0, true, false));
+	}
+
+	@Test
+	void testResolveCapabilityReasonCodeRejectsNoLocalOnSharedSubscription() {
+		MqttServerProperties serverProperties = new MqttServerProperties();
+		Assertions.assertEquals(MqttSubAckReasonCode.UNSPECIFIED_ERROR,
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/g/test/topic", 0, true, true));
+		Assertions.assertEquals(MqttSubAckReasonCode.UNSPECIFIED_ERROR,
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$queue/test/topic", 0, true, true));
+		// 普通订阅允许 No Local
+		Assertions.assertNull(
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "test/topic", 0, true, true));
 	}
 
 	@Test
@@ -68,15 +80,15 @@ class MqttSubscribeHandlerTest {
 		MqttServerProperties serverProperties = new MqttServerProperties()
 			.wildcardSubscriptionAvailable(false);
 		Assertions.assertEquals(MqttSubAckReasonCode.WILDCARD_SUBSCRIPTIONS_NOT_SUPPORTED,
-			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "test/+/topic", 0, true));
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "test/+/topic", 0, true, false));
 		Assertions.assertEquals(MqttSubAckReasonCode.WILDCARD_SUBSCRIPTIONS_NOT_SUPPORTED,
-			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/group/test/#", 0, true));
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/group/test/#", 0, true, false));
 	}
 	@Test
 	void testResolveCapabilityReasonCodeForMalformedSharedSubscription() {
 		MqttServerProperties serverProperties = new MqttServerProperties();
 		Assertions.assertEquals(MqttSubAckReasonCode.TOPIC_FILTER_INVALID,
-			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/group", 0, true));
+			MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/group", 0, true, false));
 	}
 
 	@Test
@@ -85,6 +97,6 @@ class MqttSubscribeHandlerTest {
 			.sharedSubscriptionAvailable(false)
 			.wildcardSubscriptionAvailable(false)
 			.subscriptionIdentifierAvailable(false);
-		Assertions.assertNull(MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/group/test/#", 9, false));
+		Assertions.assertNull(MqttSubscribeHandler.resolveCapabilityReasonCode(serverProperties, "$share/group/test/#", 9, false, false));
 	}
 }

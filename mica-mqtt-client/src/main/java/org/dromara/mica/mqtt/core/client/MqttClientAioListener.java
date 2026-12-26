@@ -191,10 +191,13 @@ public class MqttClientAioListener extends DefaultTioClientListener {
 			// Session Expiry Interval
 			Integer sessionExpiryInterval = mqttClientCreator.getSessionExpiryIntervalSecs();
 			if (sessionExpiryInterval != null && sessionExpiryInterval > 0) {
-				if (properties == null) {
-					properties = new MqttProperties();
+				// 拷贝后再追加：NO_PROPERTIES 不可变，且 creator 持有的对象会被多次连接复用
+				MqttProperties copy = new MqttProperties();
+				if (properties != null && properties != MqttProperties.NO_PROPERTIES) {
+					properties.listAll().forEach(copy::add);
 				}
-				properties.add(new IntegerProperty(MqttPropertyType.SESSION_EXPIRY_INTERVAL, sessionExpiryInterval));
+				copy.add(new IntegerProperty(MqttPropertyType.SESSION_EXPIRY_INTERVAL, sessionExpiryInterval));
+				properties = copy;
 			}
 			if (properties != null) {
 				builder.properties(properties);

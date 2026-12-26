@@ -94,7 +94,6 @@ public class ClusterStorage {
 			engine.open(dataDir);
 			inflightStore = new H2InflightStore(engine);
 			inflightCleaner = new InflightTtlCleaner(inflightStore, config.getInflightCleanPeriodMs());
-			inflightCleaner.start();
 			if (config.isPersistSession()) {
 				sessionStore = new H2SessionStore(engine);
 			}
@@ -105,13 +104,28 @@ public class ClusterStorage {
 				retainIndex = new RetainIndex(engine);
 				retainIndex.loadFromStore();
 			}
+			// 全部组件加载成功后才启动清理线程：启动失败时不残留对孤儿 H2 引擎的定时访问
+			inflightCleaner.start();
 			logger.info("[Storage] V3 persistence started at {}", dataDir.toAbsolutePath());
 			startupDurationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
 			return true;
 		} catch (Exception e) {
 			startupDurationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
 			logger.error("[Storage] Failed to start H2 store, falling back to in-memory mode", e);
-			engine = null;
+			// 先释放已打开的 H2 引擎与清理线程再置空：否则文件锁被孤儿 MVStore 持有，
+			// 同一 dataDir 重启 broker 时无法再次打开
+			if (inflightCleaner != null) {
+				inflightCleaner.stop();
+				inflightCleaner = null;
+			}
+			if (engine != null) {
+				try {
+					engine.close();
+				} catch (Throwable t) {
+					logger.debug("[Storage] Failed to close orphaned H2 engine", t);
+				}
+				engine = null;
+			}
 			inflightStore = null;
 			inflightCleaner = null;
 			sessionStore = null;

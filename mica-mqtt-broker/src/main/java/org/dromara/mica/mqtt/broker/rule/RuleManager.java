@@ -37,6 +37,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.UnaryOperator;
@@ -65,8 +66,10 @@ public class RuleManager {
 	 * 启动后新增的加载器立即安装一次，已安装的不会因重复 add 而重复监听。
 	 * </p>
 	 */
+	// 加载器实例用默认 identity equals/hashCode，ConcurrentHashMap 即按实例身份比较，
+	// 且 addLoader 与 start/stop 并发时不会损坏 IdentityHashMap
 	private final Set<RuleLoader> installedLoaders =
-		Collections.newSetFromMap(new IdentityHashMap<>());
+		Collections.newSetFromMap(new ConcurrentHashMap<>());
 
 	/**
 	 * 标记「本次写入由本管理器发起」，避免 store 监听器重复派发事件。
@@ -166,6 +169,8 @@ public class RuleManager {
 		if (ruleStore == null) {
 			throw new IllegalStateException("RuleStore is not set");
 		}
+		// 与 updateRule 同样的挂载校验：坏规则不能被静默持久化成"永不生效"
+		validateRuleInstallable(rule);
 		saveToStore(rule);
 		fireEvent(RuleEvent.added(rule));
 		return rule;
@@ -189,6 +194,10 @@ public class RuleManager {
 		Rule next = updater.apply(prev);
 		if (next == null) {
 			throw new IllegalArgumentException("Updater returned null for rule " + id);
+		}
+		if (!prev.getId().equals(next.getId())) {
+			// 引擎按 id 维护监听，改 id 会留下旧 id 的孤儿监听并使新规则被执行两次
+			throw new IllegalArgumentException("Rule id is immutable: " + prev.getId() + " -> " + next.getId());
 		}
 		// 先按新配置物化 matcher 与 action：安装失败时直接抛出，
 		// 不写存储、不派发 UPDATED 事件，旧规则与旧监听保持不变（失败回滚）。

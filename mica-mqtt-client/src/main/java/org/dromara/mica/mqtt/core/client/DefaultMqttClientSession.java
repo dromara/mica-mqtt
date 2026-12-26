@@ -206,6 +206,13 @@ public class DefaultMqttClientSession implements IMqttClientSession {
 
 	@Override
 	public void clearPendingPublishes() {
+		// 清理前先停掉重传定时器，避免任务滞留时间轮向已关闭的连接重发
+		for (MqttPendingPublish pendingPublish : pendingPublishData.values()) {
+			if (pendingPublish != null) {
+				pendingPublish.onPubAckReceived();
+				pendingPublish.onPubCompReceived();
+			}
+		}
 		pendingPublishData.clear();
 	}
 
@@ -240,10 +247,11 @@ public class DefaultMqttClientSession implements IMqttClientSession {
 	}
 
 	@Override
-	public void addPendingPublishMessage(MqttPublishMessage message) {
-		if (pendingPublishQueue != null) {
-			pendingPublishQueue.offer(message);
+	public boolean addPendingPublishMessage(MqttPublishMessage message) {
+		if (pendingPublishQueue == null) {
+			return false;
 		}
+		return pendingPublishQueue.offer(message);
 	}
 
 	@Override
@@ -273,6 +281,17 @@ public class DefaultMqttClientSession implements IMqttClientSession {
 		subscriptions.clear();
 		pendingSubscriptions.clear();
 		pendingUnSubscriptions.clear();
+		for (MqttPendingPublish pendingPublish : pendingPublishData.values()) {
+			if (pendingPublish != null) {
+				pendingPublish.onPubAckReceived();
+				pendingPublish.onPubCompReceived();
+			}
+		}
+		for (MqttPendingQos2Publish pendingQos2Publish : pendingQos2PublishData.values()) {
+			if (pendingQos2Publish != null) {
+				pendingQos2Publish.onPubRelReceived();
+			}
+		}
 		pendingPublishData.clear();
 		pendingQos2PublishData.clear();
 		if (pendingPublishQueue != null) {

@@ -47,6 +47,9 @@ public final class RetryProcessor<T extends MqttMessage> {
 	}
 
 	private void startTimer(TimerTaskService taskService) {
+		// 先取消上一个定时任务：同一记录在会话恢复时会在新连接上重复 start，
+		// 直接覆盖会让旧任务滞留时间轮，向已关闭的连接持续重传
+		this.stop();
 		this.ackTimerTask = taskService.addTask((systemTimer) -> {
 			return new AckTimerTask(systemTimer, () -> {
 				// 复用原固定头，重传统一置 dup，是否真正生效由编码时按报文类型判定

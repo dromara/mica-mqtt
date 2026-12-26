@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -42,7 +43,11 @@ import static org.junit.jupiter.api.Assertions.*;
  * @author L.cm
  */
 class WebSocketPingPongTest {
-	private static final int PORT = 1998;
+	/**
+	 * 绑定前探测到的空闲端口：固定端口在并发跑测试或端口被其它进程占用时会绑定失败，
+	 * 导致 {@code MqttProtocolListeners} 回滚已启动监听并抛出 IllegalStateException。
+	 */
+	private static int PORT;
 	private static final SecureRandom RANDOM = new SecureRandom();
 
 	/**
@@ -50,6 +55,9 @@ class WebSocketPingPongTest {
 	 */
 	@Test
 	void serverMustReplyPongToClientPing() throws Exception {
+		try (ServerSocket probe = new ServerSocket(0)) {
+			PORT = probe.getLocalPort();
+		}
 		MqttServer server = MqttServer.create()
 			.enableMqttWs(PORT)
 			.statEnable(false)

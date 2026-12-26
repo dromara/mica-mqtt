@@ -145,8 +145,10 @@ public abstract class AbstractFileRuleLoader implements RuleLoader {
 		if (modified == 0 || modified == lastModifiedTime) {
 			return;
 		}
-		lastModifiedTime = modified;
 		List<Rule> rules = RuleConfigParser.parse(readConfig());
+		// 解析成功后才推进 mtime：文件读到一半或临时语法错误时保留旧 mtime，
+		// 下轮轮询会原样重试，而不是把这次失败当成"已加载"永久跳过
+		lastModifiedTime = modified;
 		Map<String, Rule> current = new HashMap<>();
 		for (Rule rule : rules) {
 			current.put(rule.getId(), rule);

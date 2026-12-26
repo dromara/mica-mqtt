@@ -105,7 +105,9 @@ public class MqttAction implements Action, AutoCloseable {
 		if (targetTopic == null || targetTopic.isEmpty()) {
 			targetTopic = ctx.getTopic();
 		}
-		boolean ok = client.publish(targetTopic, ctx.getPayload(), qos, ctx.isRetain() && retain);
+		// 按配置的 retain 下发：此前与 ctx.isRetain() 相与，配置 retain=true 想把普通
+		// 遥测镜像为保留消息时永远不生效（PublishTemplateAction 的 retainOriginal 才做透传）
+		boolean ok = client.publish(targetTopic, ctx.getPayload(), qos, retain);
 		if (!ok) {
 			throw new IllegalStateException(
 				"MqttAction publish failed: " + name + " topic=" + targetTopic);
@@ -132,15 +134,23 @@ public class MqttAction implements Action, AutoCloseable {
 	 * 关闭并清空所有缓存的客户端连接（broker 关闭时调用）。
 	 */
 	public static void clearClientCache() {
-		for (Map.Entry<String, MqttClient> entry : CLIENT_CACHE.entrySet()) {
-			try {
-				entry.getValue().stop();
-			} catch (Exception e) {
-				logger.warn("Failed to stop cached mqtt client: {}", entry.getKey(), e);
+		// 同一 JVM 可能有多个 broker 共享连接缓存：只停止已无引用的连接，
+		// 不能因单个 broker 关闭而断开其它仍在用的客户端
+		synchronized (MqttAction.class) {
+			for (Map.Entry<String, MqttClient> entry : CLIENT_CACHE.entrySet()) {
+				AtomicInteger refs = CLIENT_REFS.get(entry.getKey());
+				if (refs != null && refs.get() > 0) {
+					continue;
+				}
+				try {
+					entry.getValue().stop();
+				} catch (Exception e) {
+					logger.warn("Failed to stop cached mqtt client: {}", entry.getKey(), e);
+				}
+				CLIENT_CACHE.remove(entry.getKey());
+				CLIENT_REFS.remove(entry.getKey());
 			}
 		}
-		CLIENT_CACHE.clear();
-		CLIENT_REFS.clear();
 	}
 
 	/**
@@ -164,23 +174,26 @@ public class MqttAction implements Action, AutoCloseable {
 		if (key == null) {
 			return;
 		}
-		AtomicInteger refs = CLIENT_REFS.get(key);
-		if (refs == null) {
-			return;
-		}
-		int remaining = refs.decrementAndGet();
-		if (remaining > 0) {
-			return;
-		}
-		CLIENT_REFS.remove(key);
-		MqttClient cached = CLIENT_CACHE.remove(key);
-		if (cached == null) {
-			return;
-		}
-		try {
-			cached.stop();
-		} catch (Exception e) {
-			logger.warn("Failed to stop cached mqtt client: {}", key, e);
+		// 与 buildClient 的 get-or-create 互斥，保证计数归零与移出缓存的原子性
+		synchronized (MqttAction.class) {
+			AtomicInteger refs = CLIENT_REFS.get(key);
+			if (refs == null) {
+				return;
+			}
+			int remaining = refs.decrementAndGet();
+			if (remaining > 0) {
+				return;
+			}
+			CLIENT_REFS.remove(key);
+			MqttClient cached = CLIENT_CACHE.remove(key);
+			if (cached == null) {
+				return;
+			}
+			try {
+				cached.stop();
+			} catch (Exception e) {
+				logger.warn("Failed to stop cached mqtt client: {}", key, e);
+			}
 		}
 	}
 
@@ -240,14 +253,19 @@ public class MqttAction implements Action, AutoCloseable {
 				"mqtt action requires a non-empty 'host' property: " + ref.getName());
 		}
 		String key = connectionKey(ref);
-		MqttClient cached = CLIENT_CACHE.get(key);
-		if (cached != null) {
+		// 查询、创建与加引用在同一把锁内完成：否则"最后一个持有者 release（计数归零、
+		// 连接被 stop 并移出缓存）"可能落在 get 与 retain 之间，新 action 会拿到一个
+		// 已停止且不在缓存里的客户端，之后所有发布都失败且引用无法回收
+		synchronized (MqttAction.class) {
+			MqttClient cached = CLIENT_CACHE.get(key);
+			if (cached != null) {
+				retainClient(key);
+				return cached;
+			}
+			MqttClient client = CLIENT_CACHE.computeIfAbsent(key, k -> createClient(ref, k));
 			retainClient(key);
-			return cached;
+			return client;
 		}
-		MqttClient client = CLIENT_CACHE.computeIfAbsent(key, k -> createClient(ref, k));
-		retainClient(key);
-		return client;
 	}
 
 	private static MqttClient createClient(ActionRef ref, String key) {

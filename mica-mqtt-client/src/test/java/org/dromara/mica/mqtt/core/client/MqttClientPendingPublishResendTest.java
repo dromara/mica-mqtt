@@ -145,6 +145,7 @@ class MqttClientPendingPublishResendTest {
 			.ip("127.0.0.1")
 			.port(port)
 			.clientId("resend-client-" + System.nanoTime())
+			.cleanStart(false)
 			.reconnect(true)
 			.reInterval(200)
 			.connAckTimeout(10);
@@ -292,7 +293,7 @@ class MqttClientPendingPublishResendTest {
 				if (readPacket(inputStream) == null) {
 					return;
 				}
-				writeConnAck(outputStream);
+				writeConnAck(outputStream, connectionId);
 				while (running) {
 					Packet packet = readPacket(inputStream);
 					if (packet == null) {
@@ -323,9 +324,11 @@ class MqttClientPendingPublishResendTest {
 			}
 		}
 
-		private static void writeConnAck(OutputStream outputStream) throws IOException {
-			// Session Present=1：客户端据此在重连后续传未确认的在途消息（Session Present=0 会结束旧交换）
-			outputStream.write(new byte[]{0x20, 0x03, 0x01, 0x00, 0x00});
+		private static void writeConnAck(OutputStream outputStream, int connectionId) throws IOException {
+			// 首连 Session Present=0（cleanStart=false 时服务端新建会话）；重连 Session Present=1：
+			// 客户端据此在重连后续传未确认的在途消息（Session Present=0 会结束旧交换）
+			byte sessionPresent = connectionId > 1 ? (byte) 0x01 : (byte) 0x00;
+			outputStream.write(new byte[]{0x20, 0x03, sessionPresent, 0x00, 0x00});
 			outputStream.flush();
 		}
 

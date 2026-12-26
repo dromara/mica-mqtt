@@ -110,7 +110,7 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 			MqttSubscriptionOption option = subscription.option();
 			boolean noLocal = option.isNoLocal();
 			MqttSubAckReasonCode capabilityReasonCode = resolveCapabilityReasonCode(serverProperties, topicFilter,
-				subscribeSubscriptionId, isMqtt5);
+				subscribeSubscriptionId, isMqtt5, noLocal);
 			if (capabilityReasonCode != null) {
 				reasonCodeList.add(capabilityReasonCode);
 				logger.warn("Subscribe - clientId:{} topicFilter:{} rejected by server capability negotiation reasonCode:{} packetId:{}",
@@ -155,9 +155,14 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 	}
 
 	static MqttSubAckReasonCode resolveCapabilityReasonCode(MqttServerProperties serverProperties, String topicFilter,
-															int subscriptionId, boolean isMqtt5) {
+															int subscriptionId, boolean isMqtt5, boolean noLocal) {
 		if (!isMqtt5) {
 			return null;
+		}
+		TopicFilterType filterType = TopicFilterType.getType(topicFilter);
+		// spec [MQTT-3.8.3-4]：共享订阅上设置 No Local = 1 是协议错误，拒绝该项订阅
+		if (filterType != TopicFilterType.NONE && noLocal) {
+			return MqttSubAckReasonCode.UNSPECIFIED_ERROR;
 		}
 		if (subscriptionId > 0 && !serverProperties.isSubscriptionIdentifierAvailable()) {
 			return MqttSubAckReasonCode.SUBSCRIPTION_IDENTIFIERS_NOT_SUPPORTED;
@@ -225,6 +230,12 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 		String clientId = context.getBsId();
 		int subQos = subscribe.getMqttQoS();
 		for (Message retainMessage : retainMessageList) {
+			// spec [MQTT-3.8.3-3]：No Local 订阅不向发布者本人补发保留消息
+			if (subscribe.isNoLocal() && clientId.equals(retainMessage.getFromClientId())) {
+				logger.debug("Subscribe - RetainMessage skipped due to No Local flag clientId:{} topic:{}",
+					clientId, retainMessage.getTopic());
+				continue;
+			}
 			MqttQoS publishQoS = MqttQoS.valueOf(retainMessage.getQos());
 			// spec 3.3.1：实际投递 QoS 取发布 QoS 与订阅 QoS 的较小值
 			MqttQoS mqttQoS = publishQoS.value() > subQos ? MqttQoS.valueOf(subQos) : publishQoS;
@@ -262,9 +273,36 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 					pendingPublish.startPublishRetransmissionTimer(taskService, context);
 				}
 			}
-			boolean result = Tio.send(context, publishMessage);
+			boolean result;
+			try {
+				result = Tio.send(context, publishMessage);
+			} catch (Throwable e) {
+				// 超出对端 Maximum Packet Size 等编码异常不能中断其余保留消息的下发
+				logger.error("Subscribe - RetainMessage send error, rollback in-flight. clientId:{} topic:{}",
+					clientId, retainMessage.getTopic(), e);
+				rollbackRetainPendingPublish(clientId, isHighLevelQoS, messageId);
+				continue;
+			}
+			if (!result) {
+				rollbackRetainPendingPublish(clientId, isHighLevelQoS, messageId);
+			}
 			logger.debug("Subscribe - RetainMessage send clientId:{} topic:{} qos:{} messageId:{} result:{}",
 				clientId, retainMessage.getTopic(), mqttQoS, messageId, result);
+		}
+	}
+
+	/**
+	 * 保留消息下发失败时回滚在途登记：停止重传定时器并移除记录、释放下行额度。
+	 */
+	private void rollbackRetainPendingPublish(String clientId, boolean isHighLevelQoS, int messageId) {
+		if (!isHighLevelQoS || messageId < 0) {
+			return;
+		}
+		MqttPendingPublish pendingPublish = sessionManager.getPendingPublish(clientId, messageId);
+		sessionManager.removePendingPublish(clientId, messageId);
+		if (pendingPublish != null) {
+			pendingPublish.onPubAckReceived();
+			pendingPublish.onPubCompReceived();
 		}
 	}
 
@@ -276,9 +314,13 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 	 */
 	private MqttProperties rewriteRetainProperties(ChannelContext context, Message retainMessage, int subscriptionId) {
 		MqttProperties properties = retainMessage.getProperties();
-		if (mqttServer == null || properties == null || properties.isEmpty()) {
-			// 没有属性可重写：3.x 客户端或未携带属性的消息，直接原样下发（不是过期）
+		if (mqttServer == null) {
 			return MqttProperties.NO_PROPERTIES;
+		}
+		if (properties == null || properties.isEmpty()) {
+			// 没有属性可重写（未携带属性的消息）：仍需回带本次订阅的
+			// Subscription Identifier（spec 3.3.2.3.8 / MQTT-3.3.4-4），3.x 客户端原样下发
+			return mqttServer.resolveSubscriptionProperties(context, MqttProperties.NO_PROPERTIES, subscriptionId);
 		}
 		properties = mqttServer.rewriteProperties(retainMessage.getTopic(), properties,
 			retainMessage.getPublishReceivedAt(), retainMessage.getTimestamp());

@@ -62,6 +62,7 @@ public final class TemplateRenderer {
 		StringBuilder sb = new StringBuilder(template.length() + 32);
 		int cursor = 0;
 		int length = template.length();
+		boolean substituted = false;
 		while (cursor < length) {
 			int open = template.indexOf('{', cursor);
 			if (open == -1) {
@@ -73,11 +74,18 @@ public final class TemplateRenderer {
 			}
 			String replacement = resolve(template.substring(open + 1, close), topic, clientId, ruleName, parts);
 			sb.append(template, cursor, open);
-			// 未识别的占位符原样保留
-			sb.append(replacement == null ? template.substring(open, close + 1) : replacement);
+			// 未识别的占位符原样保留；识别成功但值为空也视为已替换
+			if (replacement != null) {
+				substituted = true;
+				sb.append(replacement);
+			} else {
+				sb.append(template, open, close + 1);
+			}
 			cursor = close + 1;
 		}
-		if (sb.length() == 0) {
+		// 完全没有可替换占位符时才返回原模板；
+		// 替换结果为空串时必须返回空串，不能回退成字面量
+		if (!substituted) {
 			return template;
 		}
 		sb.append(template, cursor, length);

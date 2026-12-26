@@ -123,10 +123,12 @@ public class RuleEngine {
 			functionManager.unregister(fn.getRule().getTopicFilter(), fn);
 		}
 		listenerMap.clear();
-		// RuleManager.stop() 内部会 actionRegistry.clear()，释放全部 action
-		ruleManager.stop();
-		// 最后关闭 action 线程池：此时已无新任务提交，等待在途任务收尾
+		// 先关闭 action 线程池并等待在途任务收尾：此时 action 注册表还在，
+		// 在途任务仍能安全访问动作；再由 RuleManager.stop() 释放动作资源
+		// （actionRegistry.clear() 会停止 MqttAction 客户端等），避免在途任务
+		// 撞上刚被关闭的客户端或告警执行器
 		actionExecutor.close();
+		ruleManager.stop();
 	}
 
 	public RuleMetrics getMetrics() {
@@ -268,9 +270,20 @@ public class RuleEngine {
 			AtomicReference<String> currentAction = new AtomicReference<>(null);
 			// 取消标志：看门狗超时后置位，链内据此跳过剩余 action
 			AtomicBoolean cancelled = new AtomicBoolean(false);
+			AtomicReference<Future<?>> watchdogRef = new AtomicReference<>();
 			Future<?> future;
 			try {
-				future = actionExecutor.submit(() -> executeRule(ctx, currentAction, cancelled));
+				future = actionExecutor.submit(() -> {
+					try {
+						executeRule(ctx, currentAction, cancelled);
+					} finally {
+						// 任务完成即取消看门狗，避免已完成的执行在定时队列里无界堆积
+						Future<?> watchdog = watchdogRef.get();
+						if (watchdog != null) {
+							watchdog.cancel(false);
+						}
+					}
+				});
 			} catch (java.util.concurrent.RejectedExecutionException e) {
 				// 动作池饱和：显式拒绝，在 IO 线程上只记录失败，不执行动作。
 				// 绝不退回提交线程执行，否则慢后端会堵住 IO 线程且超时看门狗来不及介入。
@@ -279,7 +292,7 @@ public class RuleEngine {
 					rule.getId());
 				return;
 			}
-			scheduleTimeout(ctx, currentAction, cancelled, future);
+			scheduleTimeout(ctx, currentAction, cancelled, future, watchdogRef);
 		}
 
 		/**
@@ -371,13 +384,13 @@ public class RuleEngine {
 	 * @param future        规则任务
 	 */
 	private void scheduleTimeout(RuleContext ctx, AtomicReference<String> currentAction,
-								 AtomicBoolean cancelled, Future<?> future) {
+								 AtomicBoolean cancelled, Future<?> future, AtomicReference<Future<?>> watchdogRef) {
 		long timeoutMs = ctx.getRule().getTimeoutMs();
 		if (timeoutMs <= 0) {
 			return;
 		}
 		String ruleId = ctx.getRule().getId();
-		actionExecutor.schedule(() -> {
+		Future<?> watchdog = actionExecutor.schedule(() -> {
 			if (future.isDone()) {
 				return;
 			}
@@ -388,6 +401,7 @@ public class RuleEngine {
 			logger.error("rule {} timeout after {}ms, action {} cancelled",
 				ruleId, timeoutMs, actionName == null ? "-" : actionName);
 		}, timeoutMs);
+		watchdogRef.set(watchdog);
 	}
 
 	/**

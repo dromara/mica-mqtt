@@ -16,6 +16,7 @@
 
 package org.dromara.mica.mqtt.broker.rule;
 
+import org.dromara.mica.mqtt.broker.rule.action.LogActionFactory;
 import org.dromara.mica.mqtt.broker.rule.action.ActionRef;
 import org.dromara.mica.mqtt.broker.rule.store.InMemoryRuleStore;
 import org.dromara.mica.mqtt.broker.rule.store.RuleEvent;
@@ -51,6 +52,10 @@ class RuleManagerTest {
 		store = new InMemoryRuleStore();
 		ruleManager = new RuleManager();
 		ruleManager.setRuleStore(store);
+		// addRule 现在与 updateRule 一样做挂载校验，需注册测试用到的内置动作工厂
+		ruleManager.getActionRegistry().registerFactory(new LogActionFactory());
+		// addRule 现在与 updateRule 一样做挂载校验，需注册测试用到的内置动作工厂
+		ruleManager.getActionRegistry().registerFactory(new LogActionFactory());
 		ruleManager.addListener(evt -> {
 			events.add(evt);
 			if (evt.getType() == RuleEvent.Type.ADDED) {

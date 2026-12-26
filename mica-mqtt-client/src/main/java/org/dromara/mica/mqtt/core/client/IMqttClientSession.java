@@ -223,6 +223,13 @@ public interface IMqttClientSession {
 	}
 
 	/**
+	 * 重置所有在途记录的续发标记（新连接会话恢复前调用），
+	 * 让旧连接上尚未续发过的记录可以在本连接上按原阶段续发一次。
+	 */
+	default void resetPendingPublishResumeState() {
+	}
+
+	/**
 	 * 获取服务端声明的上行接收上限（Receive Maximum，spec 3.1.2.11.3）。
 	 *
 	 * @return 接收上限
@@ -277,7 +284,7 @@ public interface IMqttClientSession {
 	 *
 	 * @param message MqttPublishMessage
 	 */
-	void addPendingPublishMessage(MqttPublishMessage message);
+	boolean addPendingPublishMessage(MqttPublishMessage message);
 
 	/**
 	 * 获取并清除所有待发送的发布消息

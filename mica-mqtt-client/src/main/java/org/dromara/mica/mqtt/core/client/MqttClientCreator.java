@@ -225,6 +225,11 @@ public final class MqttClientCreator {
 	 */
 	private TimerTaskService taskService;
 	/**
+	 * taskService 是否为 creator 自建（build 时默认创建）。
+	 * 自建实例由客户端负责启动与停止；外部传入的共享实例生命周期不由客户端管理。
+	 */
+	private boolean taskServiceOwned;
+	/**
 	 * TioConfig 自定义配置
 	 */
 	private Consumer<TioConfig> tioConfigCustomize;
@@ -420,6 +425,10 @@ public final class MqttClientCreator {
 
 	public TimerTaskService getTaskService() {
 		return taskService;
+	}
+
+	public boolean isTaskServiceOwned() {
+		return taskServiceOwned;
 	}
 
 	public MqttSerializer getMqttSerializer() {
@@ -733,6 +742,7 @@ public final class MqttClientCreator {
 
 	public MqttClientCreator taskService(TimerTaskService taskService) {
 		this.taskService = taskService;
+		this.taskServiceOwned = false;
 		return this;
 	}
 
@@ -844,7 +854,9 @@ public final class MqttClientCreator {
 			.mqttJsonSerializer(this.mqttSerializer)
 			.disconnectBeforeStop(this.disconnectBeforeStop)
 			.pendingPublishQueueEnabled(this.pendingPublishQueueEnabled)
-			.pendingPublishQueueSize(this.pendingPublishQueueSize);
+			.pendingPublishQueueSize(this.pendingPublishQueueSize)
+			.publishRetryCount(this.publishRetryCount)
+			.publishRetryIntervalSecs(this.publishRetryIntervalSecs);
 	}
 
 	/**
@@ -885,6 +897,7 @@ public final class MqttClientCreator {
 		// taskService
 		if (this.taskService == null) {
 			this.taskService = new DefaultTimerTaskService();
+			this.taskServiceOwned = true;
 		}
 		// heartbeatMode
 		if (this.heartbeatMode == null) {

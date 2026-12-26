@@ -677,6 +677,9 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 			Subscribe restored = copySubscription(subscribe);
 			restored.setClientId(session.getClientId());
 			trackSubscription(restored);
+			// 共享订阅要同步持久化组成员：恢复路径若漏掉，H2 shared_sub: 的
+			// owner/backup/members 就感知不到这个被接管的客户端
+			updateSharedGroupOnSubscribe(subscribe.getTopicFilter(), session.getClientId());
 		}
 	}
 
@@ -1337,7 +1340,12 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 			delegate.removeSessionState(clientId);
 			return;
 		}
-		routeSubscriptions.remove(clientId);
+		// 会话整体删除时同步清理共享订阅的持久化成员（owner/backup/members），
+		// 否则 H2 shared_sub: 记录里残留已断开客户端，故障恢复后被当幽灵成员复活
+		Map<String, TrackedRoute> removed = routeSubscriptions.remove(clientId);
+		if (removed != null && !removed.isEmpty()) {
+			removeSharedMembership(removed, clientId);
+		}
 		delegate.remove(clientId);
 		// V3 session persistence: clear the persistent record on disconnect.
 		if (sessionStore != null) {

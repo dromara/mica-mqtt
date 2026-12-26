@@ -613,12 +613,16 @@ public class TrieTopicManager {
 		if (index >= topicParts.length) {
 			return;
 		}
+		// 规范 4.7.2：以通配符 （# 或 +）开头的过滤器不匹配以 $ 开头的主题首层
+		boolean dollarFirst = topicParts[0].startsWith("$");
 		// # 匹配当前层级及后续所有层级，无需继续向下递归
+		if (!(index == 0 && dollarFirst)) {
 		mergeSubscriptions(node.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE), subscribeMap, subscriptionIdMap);
+		}
 		int topicPartLen = topicParts.length - 1;
 		// + 匹配当前层级任意一个 part
 		Node nodeOne = node.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_ONE);
-		if (nodeOne != null) {
+		if (nodeOne != null && !(index == 0 && dollarFirst)) {
 			if (index == topicPartLen) {
 				// + 在 filter 末尾：匹配 topic 的最后一个 part
 				mergeSubscriptions(nodeOne, subscribeMap, subscriptionIdMap);

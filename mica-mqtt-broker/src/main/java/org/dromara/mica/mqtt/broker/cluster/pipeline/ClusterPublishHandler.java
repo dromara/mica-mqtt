@@ -178,6 +178,9 @@ public class ClusterPublishHandler implements MqttPublishPipelineHandler {
 		message.setRetain(context.isRetain());
 		message.setProperties(context.getProperties());
 		message.setTimestamp(context.getTimestamp());
+		// 到达时间必须跨节点透传：远端按它扣减 Message Expiry Interval，
+		// 否则慢链路转发的过期消息会被按"零耗时"重新计算而误投递
+		message.setPublishReceivedAt(context.getPublishReceivedAt());
 		return message;
 	}
 

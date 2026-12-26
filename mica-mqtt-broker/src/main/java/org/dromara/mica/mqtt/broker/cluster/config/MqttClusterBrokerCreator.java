@@ -396,7 +396,10 @@ public class MqttClusterBrokerCreator {
 			templateServices.close();
 		}
 		// 释放规则动作缓存的 MQTT 客户端连接
-		MqttAction.clearClientCache();
+		// 规则动作的 MQTT 连接由引用计数管理：上面 ruleEngine.stop() 已关闭全部 action，
+		// 每个 action.close() 会释放共享连接引用，最后一个引用者离开时连接才真正断开。
+		// 这里不能调用 MqttAction.clearClientCache()——缓存是 JVM 全局的，
+		// 会把同 JVM 内其它仍在运行的 broker 的连接一并停掉
 		ClusterStorage storage = this.clusterStorage;
 		if (storage != null) {
 			storage.stop();
@@ -436,7 +439,7 @@ public class MqttClusterBrokerCreator {
 	 * （那会导致上行报文被处理两遍、本地订阅者收两遍、规则引擎每条消息触发两遍）。
 	 * </p>
 	 */
-	private MqttServer buildInternal() {
+	private synchronized MqttServer buildInternal() {
 		MqttServer cached = this.builtServer;
 		if (cached != null) {
 			return cached;

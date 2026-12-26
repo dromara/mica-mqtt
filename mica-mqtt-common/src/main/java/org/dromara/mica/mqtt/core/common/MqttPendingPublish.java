@@ -31,12 +31,13 @@ public final class MqttPendingPublish {
 	 */
 	private volatile boolean quotaOccupied;
 	/**
-	 * 是否已在当前连接上续发过。
+	 * 是否已在当前连接上发出或处理过。
 	 * <p>
-	 * 会话恢复后同一批在途记录只续发一次；续发成功后才置位，
-	 * 后续由 ACK 触发的补发不会重复推送同一批记录。
+	 * 默认为 {@code true}：正常发布路径（服务端实时投递、保留消息下发、客户端发布）
+	 * 不参与会话恢复续发，避免 ACK 触发 drain 时把在途消息误判为"旧会话记录"重复重发。
+	 * 仅会话恢复时通过 {@code resetResumeState()} 清零，允许按原阶段续发一次。
 	 */
-	private volatile boolean resumed;
+	private volatile boolean resumed = true;
 	/**
 	 * 是否已经进入 PUBREL 阶段（QoS 2 的 PUBLISH 已被 PUBREC 确认）。
 	 * <p>
