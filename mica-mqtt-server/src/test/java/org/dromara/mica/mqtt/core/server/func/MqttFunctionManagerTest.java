@@ -112,4 +112,41 @@ class MqttFunctionManagerTest {
 		assertEquals(1, got2.size());
 		assertEquals(multi, got2.get(0));
 	}
+
+	@Test
+	void multiLevelWildcardMatchesZeroLevel() {
+		// MQTT 层级语义：+ 之后的 # 可匹配零个层级，规则树需与订阅树一致
+		Object[][] cases = {
+			{"a/+/#", "a/b"},
+			{"a/+/+/#", "a/b/c"},
+			{"/+/#", "/test"},
+			{"+/#", "a"},
+		};
+		for (Object[] cs : cases) {
+			String filter = (String) cs[0];
+			String topic = (String) cs[1];
+			MqttFunctionManager mgr = new MqttFunctionManager();
+			IMqttFunctionMessageListener fn = newListener(new AtomicInteger());
+			mgr.register(filter, fn);
+			assertEquals(1, mgr.get(topic).size(), "filter:" + filter + " topic:" + topic);
+		}
+	}
+
+	@Test
+	void multiLevelWildcardStillMatchesParentLevel() {
+		// 不回归：# 匹配父层级与显式 + 的既有场景
+		Object[][] cases = {
+			{"a/#", "a"},
+			{"a/+", "a/b"},
+			{"sport/+", "sport/"},
+		};
+		for (Object[] cs : cases) {
+			String filter = (String) cs[0];
+			String topic = (String) cs[1];
+			MqttFunctionManager mgr = new MqttFunctionManager();
+			IMqttFunctionMessageListener fn = newListener(new AtomicInteger());
+			mgr.register(filter, fn);
+			assertEquals(1, mgr.get(topic).size(), "filter:" + filter + " topic:" + topic);
+		}
+	}
 }

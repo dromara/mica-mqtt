@@ -19,6 +19,7 @@ package org.dromara.mica.mqtt.broker.rule;
 import org.dromara.mica.mqtt.broker.rule.action.ActionRef;
 import org.dromara.mica.mqtt.broker.rule.store.InMemoryRuleStore;
 import org.dromara.mica.mqtt.broker.rule.store.RuleEvent;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -91,6 +92,34 @@ class RuleManagerTest {
 		assertEquals(RuleEvent.Type.UPDATED, events.get(events.size() - 1).getType());
 		// updated 不应重复触发 ADDED，addedCount 应保持不变
 		assertEquals(beforeAdd, addedCount.get());
+	}
+
+	/**
+	 * 更新为新版本时若动作工厂无法物化（未注册类型），应明确失败且不改存储：
+	 * 旧规则仍在， UPDATED 事件不派发。
+	 */
+	@Test
+	void updateRuleWithUnregisteredActionRollsBack() {
+		Rule original = Rule.builder()
+			.id("r1")
+			.name("original")
+			.topicFilter("a/b")
+			.addAction(ActionRef.of("log"))
+			.build();
+		ruleManager.addRule(original);
+		int eventsBefore = events.size();
+
+		Assertions.assertThrows(IllegalStateException.class, () ->
+			ruleManager.updateRule("r1", prev -> Rule.builder()
+				.id(prev.getId())
+				.topicFilter("a/b")
+				.name("broken")
+				.addAction(ActionRef.of("no-such-action-type"))
+				.build()));
+
+		Rule stored = ruleManager.getRule("r1");
+		assertEquals("original", stored.getName(), "failed update must keep the previous rule in store");
+		assertEquals(eventsBefore, events.size(), "failed update must not fire UPDATED event");
 	}
 
 	@Test

@@ -161,7 +161,12 @@ public final class TopicUtil {
 	}
 
 	/**
-	 * 判断 topicFilter topicName 是否匹配
+	 * 判断 topicFilter topicName 是否匹配。
+	 *
+	 * <p>
+	 * 按 {@code /} 逐层级比对：{@code +} 匹配一个层级（层级内容可以为空，如 {@code sport/+} 匹配 {@code sport/}），
+	 * {@code #} 匹配当前层级及其后的所有层级（如 {@code sport/#} 匹配 {@code sport}）。
+	 * </p>
 	 *
 	 * @param topicFilter topicFilter
 	 * @param topicName   topicName
@@ -172,73 +177,50 @@ public final class TopicUtil {
 		char[] topicNameChars = topicName.toCharArray();
 		int topicFilterLength = topicFilterChars.length;
 		int topicNameLength = topicNameChars.length;
-		int topicFilterIdxEnd = topicFilterLength - 1;
-		int topicNameIdxEnd = topicNameLength - 1;
-		char ch;
-		// 是否进入 + 号层级通配符
-		boolean inLayerWildcard = false;
-		int wildcardCharLen = 0;
-		topicFilterLoop:
-		for (int i = 0; i < topicFilterLength; i++) {
-			ch = topicFilterChars[i];
+		if (topicNameLength == 0) {
+			// 空 topic 不合法（没有层级），只有空过滤器或单独的 # 可以匹配，保持历史行为
+			if (topicFilterLength == 0) {
+				return true;
+			}
+			validateTopicFilter(topicFilter);
+			return topicFilterLength == 1 && topicFilterChars[0] == MqttCodecUtil.TOPIC_WILDCARDS_MORE;
+		}
+		int topicFilterIdx = 0;
+		int topicNameIdx = 0;
+		while (true) {
+			if (topicFilterIdx == topicFilterLength) {
+				// topicFilter 已经匹配完，topicName 也必须恰好结束（/ 结尾会多出一个空层级）
+				return topicNameIdx == topicNameLength;
+			}
+			char ch = topicFilterChars[topicFilterIdx];
 			if (ch == MqttCodecUtil.TOPIC_WILDCARDS_MORE) {
 				// 校验: # 必须单独占据最后一级
-				validateMultiLevelWildcard(topicFilter, topicFilterChars, i, topicFilterIdxEnd);
+				validateMultiLevelWildcard(topicFilter, topicFilterChars, topicFilterIdx, topicFilterLength - 1);
 				return true;
 			} else if (ch == MqttCodecUtil.TOPIC_WILDCARDS_ONE) {
 				// 校验: 单独 + 是允许的，判断 + 号前一位是否为 /，如果有后一位也必须为 /
-				if ((i > 0 && topicFilterChars[i - 1] != MqttCodecUtil.TOPIC_LAYER) || (i < topicFilterIdxEnd && topicFilterChars[i + 1] != MqttCodecUtil.TOPIC_LAYER)) {
+				if ((topicFilterIdx > 0 && topicFilterChars[topicFilterIdx - 1] != MqttCodecUtil.TOPIC_LAYER)
+					|| (topicFilterIdx < topicFilterLength - 1 && topicFilterChars[topicFilterIdx + 1] != MqttCodecUtil.TOPIC_LAYER)) {
 					throw new IllegalArgumentException("Mqtt subscribe topicFilter illegal:" + topicFilter);
 				}
-				// 如果 + 是最后一位，判断 topicName 中是否还存在层级 /
-				// topicName index
-				int topicNameIdx = i + wildcardCharLen;
-				if (i == topicFilterIdxEnd && topicNameLength > topicNameIdx) {
-					for (int j = topicNameIdx; j < topicNameLength; j++) {
-						if (topicNameChars[j] == MqttCodecUtil.TOPIC_LAYER) {
-							return false;
-						}
-					}
-					return true;
+				// + 匹配一个层级（层级内容可以为空），topicName 直接跳到下一个层级分隔符
+				while (topicNameIdx < topicNameLength && topicNameChars[topicNameIdx] != MqttCodecUtil.TOPIC_LAYER) {
+					topicNameIdx++;
 				}
-				inLayerWildcard = true;
-			} else if (ch == MqttCodecUtil.TOPIC_LAYER) {
-				if (inLayerWildcard) {
-					inLayerWildcard = false;
-				}
-				// 预读下一位，如果是 #，并且 topicName 位数已经不足
-				int next = i + 1;
-				if ((topicFilterLength > next) && topicFilterChars[next] == MqttCodecUtil.TOPIC_WILDCARDS_MORE && topicNameLength < next) {
-					return true;
-				}
+				topicFilterIdx++;
+				continue;
 			}
-			// topicName 长度不够了
-			if (topicNameIdxEnd < i) {
-				return false;
-			}
-			// 进入通配符
-			if (inLayerWildcard) {
-				for (int j = i + wildcardCharLen; j < topicNameLength; j++) {
-					if (topicNameChars[j] == MqttCodecUtil.TOPIC_LAYER) {
-						wildcardCharLen--;
-						continue topicFilterLoop;
-					} else {
-						wildcardCharLen++;
-					}
-				}
-			}
-			// topicName index
-			int topicNameIdx = i + wildcardCharLen;
-			// topic 已经完成，topicName 还有数据
-			if (topicNameIdx > topicNameIdxEnd) {
-				return false;
+			if (topicNameIdx == topicNameLength) {
+				// topicName 已经结束，topicFilter 只剩 /# 时才匹配（如 sport/# 匹配 sport）
+				return topicFilterIdx + 2 == topicFilterLength && ch == MqttCodecUtil.TOPIC_LAYER
+					&& topicFilterChars[topicFilterIdx + 1] == MqttCodecUtil.TOPIC_WILDCARDS_MORE;
 			}
 			if (ch != topicNameChars[topicNameIdx]) {
 				return false;
 			}
+			topicFilterIdx++;
+			topicNameIdx++;
 		}
-		// 判断 topicName 是否还有数据
-		return topicFilterLength + wildcardCharLen + 1 > topicNameLength;
 	}
 
 	/**
@@ -336,7 +318,14 @@ public final class TopicUtil {
 	}
 
 	/**
-	 * 以 / 切分 topic，如果以 / 开头和 / 结尾会多一级，比 split 性能要好
+	 * 以 / 切分 topic，空层级（首尾、连续分隔符）都保留为独立的一层。
+	 * <p>
+	 * 例如：{@code /test/device} -&gt; {@code ["", "test", "device"]}，
+	 * {@code test/device/} -&gt; {@code ["test", "device", ""]}，
+	 * {@code /} -&gt; {@code ["", ""]}（两个空层级）。
+	 * <p>
+	 * 空层级必须保留：否则主题 {@code /} 只切出一层，
+	 * 前缀树查询与 {@link #match(String, String)} 会得到相反的匹配结果。
 	 *
 	 * @param topic topic
 	 * @return part 数组
@@ -346,31 +335,21 @@ public final class TopicUtil {
 		List<String> tokenList = new ArrayList<>(10);
 		char[] topicChars = topic.toCharArray();
 		int topicLength = topicChars.length;
-		int topicIdxEnd = topicLength - 1;
-		char ch;
+		if (topicLength == 0) {
+			// 空主题没有层级
+			return new String[0];
+		}
 		// 前一个位置
 		int prev = 0;
 		for (int i = 0; i < topicLength; i++) {
-			ch = topicChars[i];
-			if (MqttCodecUtil.TOPIC_LAYER == ch) {
-				// 如果 / 为起始和最后的位置，添加 / 进 topic part
-				if (i == 0) {
-					tokenList.add(TOPIC_LAYER);
-					prev++;
-				} else {
-					tokenList.add(new String(topicChars, prev, i - prev));
-					prev = i;
-					prev++;
-					if (i == topicIdxEnd) {
-						tokenList.add(TOPIC_LAYER);
-					}
-				}
-			} else {
-				if (i == topicIdxEnd) {
-					tokenList.add(new String(topicChars, prev, topicLength - prev));
-				}
+			if (MqttCodecUtil.TOPIC_LAYER == topicChars[i]) {
+				// 分隔符之间的内容就是一层，空内容（连续分隔符）同样保留
+				tokenList.add(new String(topicChars, prev, i - prev));
+				prev = i + 1;
 			}
 		}
+		// 最后一层（末尾分隔符之后为空时也是一层）
+		tokenList.add(new String(topicChars, prev, topicLength - prev));
 		return tokenList.toArray(new String[0]);
 	}
 

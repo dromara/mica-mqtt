@@ -97,7 +97,9 @@ public class SubscriptionForwardHandler implements MqttPublishPipelineHandler {
 	 * @param properties    重写后的 MQTT 5.0 属性
 	 */
 	private void forwardToSubscribers(PublishContext context, List<Subscribe> subscribeList, MqttProperties properties) {
-		TioConfig tioConfig = context.getContext().getTioConfig();
+		// 服务端 API 发起的发布没有订阅者 channel context，用服务端 config 兜底。
+		TioConfig tioConfig = context.getContext() != null
+			? context.getContext().getTioConfig() : mqttServer.getServerConfig();
 		String publisherClientId = context.getClientId();
 		try {
 			for (Subscribe subscribe : subscribeList) {
@@ -116,8 +118,11 @@ public class SubscriptionForwardHandler implements MqttPublishPipelineHandler {
 				}
 				// 发送消息
 				boolean retain = subscribe.isRetainAsPublished() && context.isRetain();
+				// MQTT 5.0 Subscription Identifier（spec 3.3.2.3.5）：下行 PUBLISH 回带本次命中的订阅标识
+				MqttProperties effectiveProperties = mqttServer.resolveSubscriptionProperties(
+					clientContext, properties, subscribe.getSubscriptionId());
 				mqttServer.publish(clientContext, clientId, topic, context.getPayload(),
-					context.getQos(), subscribe.getMqttQoS(), retain, properties);
+					context.getQos(), subscribe.getMqttQoS(), retain, effectiveProperties);
 			}
 		} catch (Throwable e) {
 			logger.error("Subscription forward error", e);

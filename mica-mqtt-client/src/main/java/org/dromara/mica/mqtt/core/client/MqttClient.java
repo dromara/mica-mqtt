@@ -70,6 +70,13 @@ public final class MqttClient implements IMqttClient {
 	private final MqttSerializer mqttSerializer;
 	private ClientChannelContext context;
 	/**
+	 * 最近一次的连接上下文，断开或移除后仍然保留。
+	 * <p>
+	 * 无参重连时依赖它发起新连接：{@link #getContext()} 只返回仍活跃的通道，
+	 * 主动断开后拿到的是 null。
+	 */
+	private volatile ClientChannelContext lastContext;
+	/**
 	 * PR10：MQTT 5.0 Topic Alias 自动维护（client 端，spec 3.3.2.3.4）。
 	 * <p>可由业务方通过 {@link #setTopicAliasManager} 替换或设置 maxAlias。
 	 */
@@ -442,6 +449,21 @@ public final class MqttClient implements IMqttClient {
 				return false;
 			}
 		}
+		// 服务端声明的上行接收上限已满（spec 3.1.2.11.3），排队等待额度释放。
+		// 排队消息不应用 Topic Alias：Topic Alias 只在当前网络连接内有效，
+		// 队列消息可能在下一次连接上才发出。
+		if (isHighLevelQoS && !clientSession.hasPublishQuota()) {
+			if (config.isPendingPublishQueueEnabled()) {
+				MqttPublishMessage queuedMessage = builder
+					.messageId(messageId)
+					.build();
+				clientSession.addPendingPublishMessage(queuedMessage);
+				logger.warn("MQTT 上行窗口已满, 消息进入待发布队列, topic:{}", topic);
+				return true;
+			}
+			logger.warn("MQTT 上行窗口已满, 待发送消息队列未开启, 消息被丢弃, topic:{}", topic);
+			return false;
+		}
 		// MQTT 5 Topic Alias 只能在 CONNACK 成功后按服务端宣告的上限应用。
 		applyTopicAlias(builder);
 		MqttPublishMessage message = builder
@@ -533,18 +555,32 @@ public final class MqttClient implements IMqttClient {
 
 	/**
 	 * 重连
+	 * <p>
+	 * 旧连接已结束时不能依赖 {@link #getContext()}（只返回仍活跃的通道），
+	 * 否则主动断开后调用重连不会有任何新连接。这里复用最近一次的连接上下文，
+	 * 与自动重连走同一个目标，避免并发拨号。
 	 */
 	public void reconnect() {
 		ClientChannelContext channelContext = getContext();
 		if (channelContext == null) {
+			channelContext = this.lastContext;
+		}
+		if (channelContext != null) {
+			try {
+				// 判断是否 removed
+				if (channelContext.isRemoved()) {
+					channelContext.setRemoved(false);
+				}
+				tioClient.reconnect(channelContext, config.getTimeout());
+			} catch (Exception e) {
+				logger.error("mqtt client reconnect error", e);
+			}
 			return;
 		}
+		// 从未建立过连接，按保存的目标直接拨号
 		try {
-			// 判断是否 removed
-			if (channelContext.isRemoved()) {
-				channelContext.setRemoved(false);
-			}
-			tioClient.reconnect(channelContext, config.getTimeout());
+			tioClient.connect(new Node(config.getIp(), config.getPort()),
+				config.getBindIp(), config.getBindPort(), config.getTimeout());
 		} catch (Exception e) {
 			logger.error("mqtt client reconnect error", e);
 		}
@@ -697,6 +733,18 @@ public final class MqttClient implements IMqttClient {
 			}
 		}
 		return this.context;
+	}
+
+	/**
+	 * 记录最近一次的连接上下文，供无参重连复用。
+	 *
+	 * @param context ClientChannelContext
+	 */
+	void rememberContext(ClientChannelContext context) {
+		if (context != null) {
+			this.lastContext = context;
+			this.context = context;
+		}
 	}
 
 	/**

@@ -53,6 +53,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * </pre>
  * The zero-padded packet-id ensures lexicographic key ordering matches numeric
  * ordering, making {@code listByClient} return entries in packet-id order.
+ * <p>
+ * {@code clientId} may itself contain {@code ':'}, so {@code listByClient}
+ * compares the whole client-id segment instead of relying on a prefix match.
+ * </p>
  *
  * <h2>Value format</h2>
  * <p>
@@ -76,6 +80,10 @@ public class H2InflightStore implements InflightStore {
 
 	static final String MAP_NAME = "mica_mqtt_inflight";
 	private static final String KEY_PREFIX = "inflight:";
+	/**
+	 * 包号在 key 中的固定长度（5 位数字，补零）。
+	 */
+	private static final int PACKET_ID_LENGTH = 5;
 
 	private final H2MvStoreImpl engine;
 	private final MVMap<String, byte[]> map;
@@ -164,6 +172,11 @@ public class H2InflightStore implements InflightStore {
 			String key = cursor.next();
 			if (!key.startsWith(prefix)) {
 				break;
+			}
+			// clientId 允许包含 ':'，只按前缀匹配会把 "dev:1" 的记录算到 "dev" 名下，
+			// 造成 QoS 1/2 在途消息跨客户端串号，这里按整段 clientId 做全等比较。
+			if (!isSameClient(key, clientId)) {
+				continue;
 			}
 			InflightEntry entry = deserialize(clientId, key, cursor.getValue());
 			if (entry != null) {
@@ -260,6 +273,28 @@ public class H2InflightStore implements InflightStore {
 	 */
 	static String buildKey(String clientId, int packetId) {
 		return String.format("%s%s:%05d", KEY_PREFIX, clientId, packetId);
+	}
+
+	/**
+	 * 判断 key 是否属于指定 clientId。
+	 * <p>
+	 * key 形如 {@code inflight:{clientId}:{packetId:05d}}，而 clientId 本身允许包含 ':'，
+	 * 因此只能用"去掉结尾的 ':' + 5 位包号"后的整段做全等比较：
+	 * 只做前缀匹配会把 {@code dev:1} 的记录算到 {@code dev} 名下（跨客户端串号）。
+	 *
+	 * @param key      存储键
+	 * @param clientId 目标客户端
+	 * @return 是否属于该客户端
+	 */
+	static boolean isSameClient(String key, String clientId) {
+		if (key == null || clientId == null || !key.startsWith(KEY_PREFIX)) {
+			return false;
+		}
+		int clientEnd = key.length() - (1 + PACKET_ID_LENGTH);
+		if (clientEnd <= KEY_PREFIX.length()) {
+			return false;
+		}
+		return key.substring(KEY_PREFIX.length(), clientEnd).equals(clientId);
 	}
 
 	// ---- Value serialization / deserialization -----------------------------------

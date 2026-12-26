@@ -146,6 +146,31 @@ mvn clean deploy -P release
 - All extension points use JDK SPI (`META-INF/services`): `ActionFactory`, `RuleMatcherFactory`, `PayloadCodecFactory`, `RuleLoaderFactory`, `RuleStoreFactory`, `AlertNotifierFactory`
 - Design doc: `docs/todo/mqtt-broker-rules-engine.md` (implementation reality in its section 16)
 
+### Session Lifecycle & Timers
+
+- **会话保留期限按协议判定一次**（`MqttConnectHandler#bindSession`）：
+  - MQTT 3.1.1：`Clean Session = false` 即持久会话，保留时长取 `v311IdleSessionTimeoutSeconds`（0 = 永久保留）；
+  - MQTT 5.0：是否保留由 `Session Expiry Interval` 决定（0 或缺省 = 连接关闭即结束，`0xFFFFFFFF` = 永久，> 0 = 断开后保留该时长），`Clean Start` 只决定本次是否丢弃旧状态；`DISCONNECT` 可按 spec 3.14.2.2 更新该值。
+  - 判定结果落在 `MqttSessionState`：`persistent` 决定断开后删还是留，`sessionExpirySeconds` 只在 `persistent` 时有效（归一化后 0 = 不自动过期）。**不要再用"过期时长 > 0"反推是否持久** —— 永久会话的时长就是 0。
+- **定时任务必须挂上时间轮**：`SessionExpireScheduler`（会话过期）与 `WillDelayScheduler`（遗嘱延迟）都持有 `MqttServerCreator` 的 `TimerTaskService`，`schedule*` 时必须 `taskService.add(task)`；只把 `TimerTask` 存进 map 不会触发。
+- **Will Delay Interval 从断线时刻计时**：CONNECT 只登记时长（`WillDelayScheduler#prepare`），断开时才启动任务，取"延迟到期"与"会话结束"中较早者；客户端在延迟窗口内重连会撤销待发任务。
+
+### 客户端发送与恢复
+
+- **上行/下行额度是两笔独立账**：服务端侧 `MqttPendingPublish` 的 `quotaOccupied`/`resumed` 只统计"本连接已发出未确认"；客户端侧 `IMqttClientSession` 按 CONNACK 的 Receive Maximum 初始化额度，PUBACK/PUBCOMP/失败 PUBREC 各只释放一次。两侧会话恢复都需要先解除旧额度占用、再续发时重新占位。
+- **客户端恢复续传分支**：CONNACK `Session Present=1` 时 `DefaultMqttClientProcessor#resumePendingPublishes` 按原包号与 QoS 阶段续发（PUBREC 前发带 DUP 的 PUBLISH，PUBREC 后发 PUBREL）；`MqttPendingPublish` 的 `pubRelSent`/`pubRelMessage` 记录 QoS2 阶段。`Session Present=0` 时 `clearPendingPublishes()` 结束旧交换。
+- **`MqttPendingSubscription` 持可写副本**：重连补订阅确认前 `unSubscribe` 只标记取消，不改原始列表；SUBACK 原因码与请求按原序对齐，已取消项不得被迟到 SUBACK 复活。
+- **无参 `MqttClient#reconnect()` 用 `lastContext`**：`getContext()` 只返回仍活跃的通道，主动断开后为 null；`MqttClientAioListener#onAfterConnected` 记录最近上下文供重连复用。
+- **主题空层级表示为空串**：`TopicUtil.getTopicParts` 保留首尾与连续分隔符产生的空层级，`TrieTopicManager` 过滤器重建统一用 `+ "/"` 连接，不用 `"/"` 作标记。
+
+### 发布与资源生命周期
+
+- **服务端 `publishAll` 走发布管线**：`MqttServer#publishAll` 构造 `PublishContext(serverInitiated=true)` 交给 `publishPipeline`，`ClusterPublishHandler` 据此做跨节点选路。管线中的 retain 存储与消息监听器对 serverInitiated 跳过；`SubscriptionForwardHandler` 在没有 channel context 时用 serverConfig 兜底。远端转发来的消息走 `deliverLocal`，不再重复选路。
+- **遗嘱断开语义**：只有 DISCONNECT `0x00` 取消并清理遗嘱（`bizStatus=true`）；`0x04`（Disconnect with Will Message）与其它错误原因码保持 `bizStatus=false`，由 `onBeforeClose` 发送遗嘱。被顶替连接（`KICK_EACH_OTHER`）不发遗嘱。
+- **Keep Alive 按连接写原始时长**：`MqttConnectHandler` 对任何正的协商值（含 Server Keep Alive 覆盖）都 `context.setHeartbeatTimeout`，不能因等于全局默认值而跳过。
+- **停止时释放自建资源**：`MqttServer#stop` 先取消会话过期/遗嘱延迟任务，再关闭自建的 `TimerTaskService`（外部传入的共享实例不关）；`MqttProtocolListeners#start` 多协议中途失败逆序停止已启动实例。`TioServerConfig` 用 Creator 的 tioExecutor/groupExecutor 构造，不用默认自建池。
+- **规则失败不破坏旧状态**：`RuleManager#updateRule` 写入前先物化 matcher/action，失败即抛错且不改存储、不派发事件；`RuleEngine` 物化失败时保留旧监听。规则加载器按实例记录安装状态，启动后 addLoader 立即安装一次。动作池饱和用 `AbortPolicy` 显式拒绝，不在提交线程执行。
+
 ### Design Patterns
 
 1. **Builder Pattern**: `MqttClient.create()`, `MqttServer.create()`, `MqttPublishMessage.builder()`

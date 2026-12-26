@@ -25,6 +25,7 @@ import org.dromara.mica.mqtt.codec.MqttMessageType;
 import org.dromara.mica.mqtt.codec.MqttQoS;
 import org.dromara.mica.mqtt.codec.codes.MqttConnectReasonCode;
 import org.dromara.mica.mqtt.codec.codes.MqttDisconnectReasonCode;
+import org.dromara.mica.mqtt.codec.codes.MqttPubRelReasonCode;
 import org.dromara.mica.mqtt.codec.message.*;
 import org.dromara.mica.mqtt.codec.message.builder.MqttTopicSubscription;
 import org.dromara.mica.mqtt.codec.message.header.*;
@@ -75,6 +76,10 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 					message.getProperties().getSubscriptionIdentifiersAvailable();
 				mqttClientCreator.setSubscriptionIdentifiersAvailable(
 					subscriptionIdentifiersAvailable == null || subscriptionIdentifiersAvailable);
+				// 0. 建立服务端声明的上行接收上限（Receive Maximum，spec 3.1.2.11.3）
+				Integer receiveMaximum = message.getProperties().getReceiveMaximum();
+				clientSession.setReceiveMaximum(receiveMaximum == null
+					? IMqttClientSession.DEFAULT_RECEIVE_MAXIMUM : receiveMaximum);
 				// 1. 连接成功的日志
 				context.setAccepted(true);
 				if (logger.isInfoEnabled()) {
@@ -85,10 +90,14 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 				publishConnectEvent(context);
 				// 3. 发送订阅，不管服务端是否存在 session 都发送
 				reSendSubscription(context);
-				// 4. 发送队列中待发送的消息
+				// 4. 会话恢复：服务端保留了会话则续传未完成的发布，否则结束旧交换
+				if (connAckVariableHeader.isSessionPresent()) {
+					resumePendingPublishes(context);
+				} else {
+					clientSession.clearPendingPublishes();
+				}
+				// 5. 发送队列中待发送的消息
 				flushPendingPublishMessages(context);
-				// 5. 补发已发出但未确认的 QoS1/2 消息
-				reSendPendingPublish(context);
 				break;
 			case CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD:
 			case CONNECTION_REFUSED_IDENTIFIER_REJECTED:
@@ -194,7 +203,10 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 	}
 
 	/**
-	 * 刷新并发送队列中待发送的消息
+	 * 刷新并发送队列中待发送的消息。
+	 * <p>
+	 * 高 QoS 消息受服务端声明的上行接收上限约束，窗口已满时剩余消息重新排队，
+	 * 等 PUBACK/PUBCOMP 释放额度后再发。
 	 *
 	 * @param context ChannelContext
 	 */
@@ -209,6 +221,11 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 			boolean isHighLevelQoS = MqttQoS.QOS1 == qos || MqttQoS.QOS2 == qos;
 			// 如果是高版本的 qos
 			if (isHighLevelQoS) {
+				if (!clientSession.hasPublishQuota()) {
+					// 上行窗口已满，剩余消息重新排队
+					clientSession.addPendingPublishMessage(message);
+					continue;
+				}
 				MqttPendingPublish pendingPublish = new MqttPendingPublish(message, qos);
 				pendingPublish.setRetryPolicy(
 					mqttClientCreator.getPublishRetryCount(), mqttClientCreator.getPublishRetryIntervalSecs());
@@ -225,52 +242,43 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 	}
 
 	/**
-	 * 补发已发出但未确认的 QoS1/2 消息。
+	 * 会话恢复后续传未完成的发布（spec 4.4）。
 	 * <p>
-	 * 断线时已经发出、但还没收到 PUBACK/PUBCOMP 的消息，在旧连接消失后就没人再发了，
-	 * 直接丢弃会让调用方以为消息已经送达（spec 4.4 要求重新发送未确认的 PUBLISH）。
-	 * <ul>
-	 *     <li>已收到 PUBREC 的：处于 QoS2 的 PUBREL 阶段，补发 PUBREL；</li>
-	 *     <li>其余的：补发 PUBLISH 并置 DUP=1，packetId 保持不变。</li>
-	 * </ul>
+	 * 按原包号、原 QoS 阶段续发：未进入 PUBREL 阶段续发带 DUP 的 PUBLISH，
+	 * 已进入则续发 PUBREL。
 	 *
 	 * @param context ChannelContext
 	 */
-	private void reSendPendingPublish(ChannelContext context) {
+	private void resumePendingPublishes(ChannelContext context) {
 		List<MqttPendingPublish> pendingPublishes = clientSession.getPendingPublishes();
 		if (pendingPublishes.isEmpty()) {
 			return;
 		}
-		int count = 0;
+		logger.info("MQTT resuming {} pending publish messages", pendingPublishes.size());
 		for (MqttPendingPublish pendingPublish : pendingPublishes) {
-			MqttPublishMessage origin = pendingPublish.getMessage();
-			if (origin == null) {
-				continue;
+			if (!clientSession.hasPublishQuota()) {
+				// 上行窗口已满，本次只续传能发出的部分，其余等额度释放后再续
+				break;
 			}
-			MqttMessage pubRelMessage = pendingPublish.getPubRelMessage();
-			if (pubRelMessage != null) {
-				// 已进入 QoS2 的 PUBREL 阶段，补发 PUBREL
-				// （PUBREL 固定头的 DUP 位是保留位，编码层不会写出去，这里只与重传逻辑保持一致）
-				pubRelMessage.fixedHeader().setDup(true);
+			MqttPublishMessage message = pendingPublish.getMessage();
+			int packetId = message.variableHeader().packetId();
+			if (pendingPublish.isPubRelSent()) {
+				// QoS 2 已经过 PUBREC，续发 PUBREL
+				MqttMessage pubRelMessage = pendingPublish.getPubRelMessage();
+				if (pubRelMessage == null) {
+					continue;
+				}
+				boolean relResult = Tio.send(context, pubRelMessage);
+				logger.debug("MQTT resume PubRel packetId:{} result:{}", packetId, relResult);
 				pendingPublish.startPubRelRetransmissionTimer(taskService, context);
-				Tio.send(context, pubRelMessage);
 			} else {
-				int packetId = origin.variableHeader().packetId();
-				MqttPublishMessage dupMessage = MqttPublishMessage.builder()
-					.topicName(origin.variableHeader().topicName())
-					.payload(origin.payload())
-					.qos(origin.fixedHeader().qosLevel())
-					.isDup(true)
-					.retained(false)
-					.messageId(packetId)
-					.properties(origin.variableHeader().properties())
-					.build();
+				// 续发 PUBLISH，必须带 DUP 标识
+				message.fixedHeader().setDup(true);
+				boolean publishResult = Tio.send(context, message);
+				logger.debug("MQTT resume Publish packetId:{} result:{}", packetId, publishResult);
 				pendingPublish.startPublishRetransmissionTimer(taskService, context);
-				Tio.send(context, dupMessage);
 			}
-			count++;
 		}
-		logger.info("MQTT re-sent {} pending publish messages after reconnect", count);
 	}
 
 	@Override
@@ -297,7 +305,7 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 			Short reasonCode = reasonCodeList.get(0);
 			// reasonCodes 范围，0 ~ 2
 			if (reasonCode != null && reasonCode >= 0 && reasonCode <= 2) {
-				subscribedList.addAll(subscriptionList);
+				subscribedList.addAll(paddingSubscribe.getActiveSubscriptionList());
 			}
 		} else {
 			// MQTT 5.0 要求 Broker 对批量订阅中的每个主题返回独立的 reason code（原因码），与订阅请求中的主题顺序一一对应
@@ -308,6 +316,9 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 				// reasonCodes 范围
 				if (reasonCode == null || reasonCode < 0 || reasonCode > 2) {
 					logger.error("MqttClient topicFilter:{} subscribe failed reasonCodes:{} packetId:{}", topicFilter, reasonCode, packetId);
+				} else if (paddingSubscribe.isCancelled(topicFilter)) {
+					// 确认到达前已取消订阅，不复活监听
+					logger.info("MqttClient topicFilter:{} unsubscribed before SubAck, skip packetId:{}", topicFilter, packetId);
 				} else {
 					subscribedList.add(subscription);
 				}
@@ -315,6 +326,13 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 		}
 		// 判断订阅结果，对于没有订阅成功的，使其触发重试
 		if (subscribedList.isEmpty()) {
+			if (paddingSubscribe.getActiveSubscriptionList().isEmpty()) {
+				// 确认到达前已全部取消订阅，结束重试且不复活监听
+				paddingSubscribe.onSubAckReceived();
+				clientSession.removePaddingSubscribe(packetId);
+				logger.info("MqttClient subscriptionList:{} all unsubscribed before SubAck packetId:{}", subscriptionList, packetId);
+				return;
+			}
 			logger.error("MqttClient subscriptionList:{} subscribe failed packetId:{}", subscriptionList, packetId);
 			return;
 		} else {
@@ -395,7 +413,7 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 	}
 
 	@Override
-	public void processPubAck(MqttPubAckMessage message) {
+	public void processPubAck(ChannelContext context, MqttPubAckMessage message) {
 		int packetId = message.variableHeader().messageId();
 		logger.debug("MqttClient PubAck packetId:{}", packetId);
 		MqttPendingPublish pendingPublish = clientSession.getPendingPublish(packetId);
@@ -408,6 +426,8 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 		}
 		pendingPublish.onPubAckReceived();
 		clientSession.removePendingPublish(packetId);
+		// 额度释放，冲刷待发队列
+		flushPendingPublishMessages(context);
 	}
 
 	@Override
@@ -418,10 +438,23 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 		if (pendingPublish == null) {
 			return;
 		}
+		// PUBREC 原因码：MQTT 5.0 中 >= 0x80 表示失败（spec 3.4.2.1）
+		byte reasonCode = resolvePubRecReasonCode(message);
+		if (isFailureReasonCode(reasonCode)) {
+			// 失败：不再进入 PUBREL 阶段，停止计时、清在途并释放额度
+			pendingPublish.onPubAckReceived();
+			clientSession.removePendingPublish(packetId);
+			logger.error("MqttClient PubRec failed packetId:{} reasonCode:0x{}", packetId,
+				String.format("%02X", reasonCode & 0xFF));
+			// 释放额度后冲刷待发队列
+			flushPendingPublishMessages(context);
+			return;
+		}
 		pendingPublish.onPubAckReceived();
 
+		// 只沿用包号，构造合法的 PUBREL（PUBREC 的原因码不适用于 PUBREL）
 		MqttFixedHeader fixedHeader = new MqttFixedHeader(MqttMessageType.PUBREL, false, MqttQoS.QOS1, false, 0);
-		MqttMessageIdVariableHeader variableHeader = (MqttMessageIdVariableHeader) message.variableHeader();
+		MqttMessageIdVariableHeader variableHeader = MqttMessageIdVariableHeader.from(packetId);
 		MqttMessage pubRelMessage = new MqttMessage(fixedHeader, variableHeader);
 
 		pendingPublish.setPubRelMessage(pubRelMessage);
@@ -429,7 +462,31 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 
 		// 发送消息
 		boolean result = Tio.send(context, pubRelMessage);
-		logger.debug("Publish - PubRec send packetId:{} result:{}", packetId, result);
+		logger.debug("Publish - PubRel send packetId:{} result:{}", packetId, result);
+	}
+
+	/**
+	 * 提取 PUBREC 的原因码，MQTT 3.1.1 没有原因码时按成功处理。
+	 *
+	 * @param message MqttMessage
+	 * @return 原因码
+	 */
+	private static byte resolvePubRecReasonCode(MqttMessage message) {
+		Object variableHeader = message.variableHeader();
+		if (variableHeader instanceof MqttPubReplyMessageVariableHeader) {
+			return ((MqttPubReplyMessageVariableHeader) variableHeader).reasonCode();
+		}
+		return MqttPubRelReasonCode.SUCCESS.value();
+	}
+
+	/**
+	 * 判断原因码是否表示失败（无符号比较，0x80 及以上为错误）。
+	 *
+	 * @param reasonCode 原因码
+	 * @return 是否失败
+	 */
+	private static boolean isFailureReasonCode(byte reasonCode) {
+		return Byte.toUnsignedInt(reasonCode) >= 0x80;
 	}
 
 	@Override
@@ -452,7 +509,7 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 	}
 
 	@Override
-	public void processPubComp(MqttMessage message) {
+	public void processPubComp(ChannelContext context, MqttMessage message) {
 		int packetId = ((MqttMessageIdVariableHeader) message.variableHeader()).messageId();
 		MqttPendingPublish pendingPublish = clientSession.getPendingPublish(packetId);
 		if (pendingPublish == null) {
@@ -464,6 +521,8 @@ public class DefaultMqttClientProcessor implements IMqttClientProcessor {
 		}
 		pendingPublish.onPubCompReceived();
 		clientSession.removePendingPublish(packetId);
+		// 额度释放，冲刷待发队列
+		flushPendingPublishMessages(context);
 	}
 
 	@Override

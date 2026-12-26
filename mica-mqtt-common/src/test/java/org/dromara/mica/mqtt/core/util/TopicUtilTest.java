@@ -294,9 +294,10 @@ class TopicUtilTest {
 	@Test
 	void testGetTopicParts() {
 		// 测试 getTopicParts 方法
+		// 空层级（首尾、连续分隔符）都保留为独立的一层
 		String[] parts1 = TopicUtil.getTopicParts("/test/device001");
 		Assertions.assertEquals(3, parts1.length);
-		Assertions.assertEquals("/", parts1[0]);
+		Assertions.assertEquals("", parts1[0]);
 		Assertions.assertEquals("test", parts1[1]);
 		Assertions.assertEquals("device001", parts1[2]);
 
@@ -307,14 +308,15 @@ class TopicUtilTest {
 
 		String[] parts3 = TopicUtil.getTopicParts("/test/device001/");
 		Assertions.assertEquals(4, parts3.length);
-		Assertions.assertEquals("/", parts3[0]);
+		Assertions.assertEquals("", parts3[0]);
 		Assertions.assertEquals("test", parts3[1]);
 		Assertions.assertEquals("device001", parts3[2]);
-		Assertions.assertEquals("/", parts3[3]);
+		Assertions.assertEquals("", parts3[3]);
 
 		String[] parts4 = TopicUtil.getTopicParts("/");
-		Assertions.assertEquals(1, parts4.length);
-		Assertions.assertEquals("/", parts4[0]);
+		Assertions.assertEquals(2, parts4.length);
+		Assertions.assertEquals("", parts4[0]);
+		Assertions.assertEquals("", parts4[1]);
 
 		String[] parts5 = TopicUtil.getTopicParts("");
 		Assertions.assertEquals(0, parts5.length);
@@ -535,9 +537,9 @@ class TopicUtilTest {
 		Assertions.assertTrue(TopicUtil.match("/+/+/+", "/a/b/c"));
 		Assertions.assertFalse(TopicUtil.match("/+/+/+", "/a/b"));
 
-		// + 和 # 组合
+		// + 和 # 组合：MQTT 4.7.1 中 # 也匹配父层级（零个层级）
 		Assertions.assertTrue(TopicUtil.match("/+/#", "/test/data/more"));
-		Assertions.assertFalse(TopicUtil.match("/+/#", "/test"));
+		Assertions.assertTrue(TopicUtil.match("/+/#", "/test"));
 
 		// 长路径匹配
 		Assertions.assertTrue(TopicUtil.match("/a/b/c/d/e", "/a/b/c/d/e"));
@@ -579,9 +581,9 @@ class TopicUtilTest {
 
 		String[] parts2 = TopicUtil.getTopicParts("//");
 		Assertions.assertEquals(3, parts2.length);
-		Assertions.assertEquals("/", parts2[0]);
+		Assertions.assertEquals("", parts2[0]);
 		Assertions.assertEquals("", parts2[1]);
-		Assertions.assertEquals("/", parts2[2]);
+		Assertions.assertEquals("", parts2[2]);
 
 		String[] parts3 = TopicUtil.getTopicParts("a/b/c/d/e/f/g/h/i/j");
 		Assertions.assertEquals(10, parts3.length);
@@ -625,6 +627,31 @@ class TopicUtilTest {
 		// 这个用例记录当前语义，使用方应通过 @TopicParam/参数名 显式声明避免漏写。
 		String result = TopicUtil.resolveTopic("/sys/${productKey}/thing/sub", new HashMap<String, Object>());
 		Assertions.assertEquals("/sys//thing/sub", result);
+	}
+
+	/**
+	 * 逐层级语义：# 匹配零个或多个层级，+ 匹配一个层级（层级内容允许为空）。
+	 * <p>
+	 * 这些用例在修复前均返回 false，会导致保留消息过滤（getRetainMessage）、
+	 * 集群路由（ClusterMqttSessionManager）等按 topicFilter 匹配的场景漏投递。
+	 * </p>
+	 */
+	@Test
+	void matchMustFollowMqttLevelSemantics() {
+		// + 匹配一个层级，空层级同样算一个层级
+		Assertions.assertTrue(TopicUtil.match("sport/+", "sport/"));
+		Assertions.assertTrue(TopicUtil.match("/iot/+/+", "/iot//"));
+		Assertions.assertTrue(TopicUtil.match("a/+/+", "a/a/"));
+		Assertions.assertTrue(TopicUtil.match("a/+//", "a///"));
+		// 层级数不同则不能匹配
+		Assertions.assertFalse(TopicUtil.match("sport/+", "sport"));
+		Assertions.assertFalse(TopicUtil.match("sport/+", "sport/a/b"));
+		Assertions.assertFalse(TopicUtil.match("a/+", "a/b/c"));
+		Assertions.assertFalse(TopicUtil.match("a/b", "a/"));
+		// # 匹配零个层级：a/+/# 中的 # 匹配 a/b 的最后一个层级
+		Assertions.assertTrue(TopicUtil.match("a/+/#", "a/b"));
+		Assertions.assertTrue(TopicUtil.match("a/+/#", "a/b/c"));
+		Assertions.assertTrue(TopicUtil.match("a/+/#", "a/"));
 	}
 
 }

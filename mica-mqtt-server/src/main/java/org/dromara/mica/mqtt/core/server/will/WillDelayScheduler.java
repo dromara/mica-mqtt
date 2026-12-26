@@ -17,6 +17,9 @@
 package org.dromara.mica.mqtt.core.server.will;
 
 import net.dreamlu.mica.net.utils.timer.TimerTask;
+import net.dreamlu.mica.net.utils.timer.TimerTaskService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -26,17 +29,78 @@ import java.util.concurrent.ConcurrentMap;
  *
  * <p>维护 {@code clientId -> TimerTask} 映射，支持：
  * <ul>
- *     <li>CONNECT 时为 clientId 注册延迟发送 Will 消息的 {@link TimerTask}；</li>
+ *     <li>CONNECT 时登记 Will Delay Interval（只登记时长，不启动任务）；</li>
+ *     <li>连接断开时按"延迟到期与会话结束中较早者"启动延迟发送任务；</li>
  *     <li>DISCONNECT（正常断开）、重连、清除时取消对应 TimerTask，避免误发 Will。</li>
  * </ul>
+ *
+ * <p>spec 3.1.3.5：Will Delay Interval 从网络连接关闭时开始计时，
+ * 因此不能在 CONNECT 时就启动任务——否则连接存活超过延迟时长后，
+ * 遗嘱会在客户端仍在线时被提前发布。
  *
  * <p>线程安全：使用 {@link ConcurrentHashMap}。
  *
  * @author L.cm
  */
 public class WillDelayScheduler {
+	private static final Logger logger = LoggerFactory.getLogger(WillDelayScheduler.class);
 
 	private final ConcurrentMap<String, TimerTask> tasks = new ConcurrentHashMap<>();
+	/**
+	 * 各 clientId 当前连接声明的 Will Delay Interval（毫秒），0 表示不需要延迟。
+	 */
+	private final ConcurrentMap<String, Long> delayMillisMap = new ConcurrentHashMap<>();
+	/**
+	 * 时间轮：任务必须真正提交到这里才会到期执行。
+	 */
+	private final TimerTaskService taskService;
+
+	public WillDelayScheduler() {
+		this(null);
+	}
+
+	public WillDelayScheduler(TimerTaskService taskService) {
+		this.taskService = taskService;
+	}
+
+	/**
+	 * 登记 clientId 在 CONNECT 中声明的 Will Delay Interval（毫秒）。
+	 * <p>这里只登记参数，真正的定时任务在连接断开时才启动（spec 3.1.3.5）。
+	 *
+	 * @param clientId    客户端 ID
+	 * @param delayMillis 延迟（毫秒），0 表示不延迟
+	 */
+	public void prepare(String clientId, long delayMillis) {
+		if (clientId == null || clientId.isEmpty()) {
+			return;
+		}
+		delayMillisMap.put(clientId, Math.max(delayMillis, 0L));
+	}
+
+	/**
+	 * 读取 clientId 登记的 Will Delay Interval（毫秒），未登记返回 0。
+	 *
+	 * @param clientId 客户端 ID
+	 * @return 延迟时长（毫秒）
+	 */
+	public long getDelayMillis(String clientId) {
+		if (clientId == null) {
+			return 0L;
+		}
+		Long delayMillis = delayMillisMap.get(clientId);
+		return delayMillis == null ? 0L : delayMillis;
+	}
+
+	/**
+	 * 清除 clientId 登记的 Will Delay Interval（不动已启动的定时任务）。
+	 *
+	 * @param clientId 客户端 ID
+	 */
+	public void clearDelay(String clientId) {
+		if (clientId != null) {
+			delayMillisMap.remove(clientId);
+		}
+	}
 
 	/**
 	 * 注册 clientId 的 Will Delay 任务。
@@ -68,6 +132,12 @@ public class WillDelayScheduler {
 		};
 		holder[0] = task;
 		tasks.put(clientId, task);
+		// 提交给运行中的时间轮，否则任务永远不会到期
+		if (taskService != null) {
+			taskService.add(task);
+		} else {
+			logger.warn("Will delay task not scheduled - clientId:{} no TimerTaskService bound.", clientId);
+		}
 		return task;
 	}
 
@@ -78,6 +148,10 @@ public class WillDelayScheduler {
 	 * @return 是否真的取消了一个任务
 	 */
 	public boolean cancel(String clientId) {
+		clearDelay(clientId);
+		if (clientId == null) {
+			return false;
+		}
 		TimerTask task = tasks.remove(clientId);
 		if (task == null) {
 			return false;
@@ -102,5 +176,6 @@ public class WillDelayScheduler {
 	public void clear() {
 		tasks.values().forEach(TimerTask::cancel);
 		tasks.clear();
+		delayMillisMap.clear();
 	}
 }

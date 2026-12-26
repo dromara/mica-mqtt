@@ -98,11 +98,10 @@ public class MqttServerAioListener extends DefaultTioServerListener {
 			return;
 		}
 		// 4. 对于异常断开连接，处理遗嘱消息
-		// MQTT 5.0 Will Delay Interval（spec 3.1.3.5）：若 clientId 上有"待触发"的 Will Delay 任务，
-		// 则跳过这里的立即发送；任务到期后由 WillDelayScheduler 调度处理。
-		// 取消判定按"是否已调度"决定——即使异常断开也允许延迟窗口（spec 允许）。
-		if (isNotNormalDisconnect && !willDelayScheduler.isScheduled(clientId)) {
-			sendWillMessage(clientId);
+		// MQTT 5.0 Will Delay Interval（spec 3.1.3.5）：客户端声明了延迟时，
+		// 延迟从网络连接关闭时开始计时，取"延迟到期"与"会话结束"中较早者。
+		if (isNotNormalDisconnect && context.getCloseCode() != ChannelContext.CloseCode.KICK_EACH_OTHER) {
+			publishWillMessage(clientId, context.getId());
 		}
 		// 5. 会话处理
 		// 归属校验：互踢场景下旧连接的关闭回调可能晚于新连接的 CONNECT，
@@ -120,6 +119,56 @@ public class MqttServerAioListener extends DefaultTioServerListener {
 		}
 		// 6. 下线事件
 		notify(context, clientId, remark);
+	}
+
+	/**
+	 * 异常断开时发布遗嘱消息（spec 3.1.3.5）。
+	 * <p>
+	 * 1. 归属校验：会话已被新连接接管时（互踢），旧连接的关闭回调不能发布新连接的遗嘱；
+	 * 2. 延迟发送：客户端声明了 Will Delay Interval 时，从断线时刻开始计时；
+	 * 3. 客户端在延迟窗口内重连，CONNECT 会撤销待发任务，遗嘱不会重复发布。
+	 *
+	 * @param clientId     客户端 ID
+	 * @param connectionId 当前连接的 id（ChannelContext#getId）
+	 */
+	private void publishWillMessage(String clientId, String connectionId) {
+		// 归属校验：会话已被新连接接管，旧连接不再拥有该遗嘱
+		if (!sessionManager.isSessionOwner(clientId, connectionId)) {
+			logger.debug("Will message skipped - clientId:{} session taken over by another connection.", clientId);
+			return;
+		}
+		long delayMillis = resolveWillDelayMillis(clientId);
+		if (delayMillis <= 0) {
+			sendWillMessage(clientId);
+			return;
+		}
+		willDelayScheduler.clearDelay(clientId);
+		willDelayScheduler.schedule(clientId, delayMillis, () -> sendWillMessage(clientId));
+		logger.debug("Will message delayed - clientId:{} delayMillis:{}", clientId, delayMillis);
+	}
+
+	/**
+	 * 计算遗嘱延迟时长：取 Will Delay Interval 与会话剩余期限中较早者。
+	 * <p>
+	 * 非持久会话在断开时会话立即结束（spec 3.1.2.11.2），遗嘱随之立即发布。
+	 *
+	 * @param clientId 客户端 ID
+	 * @return 延迟时长（毫秒），0 表示立即发布
+	 */
+	private long resolveWillDelayMillis(String clientId) {
+		long delayMillis = willDelayScheduler.getDelayMillis(clientId);
+		if (delayMillis <= 0) {
+			return 0L;
+		}
+		if (!sessionManager.isPersistentSession(clientId)) {
+			return 0L;
+		}
+		int expirySeconds = sessionManager.getSessionExpiryInterval(clientId);
+		if (expirySeconds > 0) {
+			// 会话先结束 → 遗嘱在会话结束时发布
+			delayMillis = Math.min(delayMillis, expirySeconds * 1000L);
+		}
+		return delayMillis;
 	}
 
 	private void sendWillMessage(String clientId) {
@@ -163,13 +212,17 @@ public class MqttServerAioListener extends DefaultTioServerListener {
 
 	private void cleanSession(String clientId) {
 		try {
-			int expirySeconds = sessionManager.getSessionExpiryInterval(clientId);
-			if (!sessionManager.isCleanStart(clientId) && expirySeconds > 0) {
-				// 持久会话：标记过期时间并调度清理，到期后由 SessionExpireScheduler 回收
-				sessionManager.markSessionExpiry(clientId);
-				if (!sessionExpireScheduler.isScheduled(clientId)) {
+			// 会话是否保留由持久标志决定（MQTT 3.1.1：Clean Session = false；
+			// MQTT 5.0：Session Expiry Interval > 0），不能再用"过期时长 > 0"反推，
+			// 否则永久会话（时长归一化为 0）断开即被误删。
+			if (sessionManager.isPersistentSession(clientId)) {
+				int expirySeconds = sessionManager.getSessionExpiryInterval(clientId);
+				if (expirySeconds > 0) {
+					// 有限期会话：标记过期时间并调度清理，到期后由 SessionExpireScheduler 回收
+					sessionManager.markSessionExpiry(clientId);
 					sessionExpireScheduler.scheduleExpire(clientId, expirySeconds);
 				}
+				// 过期时长为 0 表示永久保留，不调度过期任务
 				return;
 			}
 			sessionManager.remove(clientId);

@@ -325,23 +325,23 @@ class MqttSessionManagerTest {
 	}
 
 	// ----------------------------------------------------------------------------
-	// QoS 合并与 noLocal
+	// 重复订阅同一过滤器：整体覆盖
 	// ----------------------------------------------------------------------------
 
 	@Test
-	void testAddSubscribeQosMaxMerge() {
+	void testAddSubscribeSameFilterOverwrite() {
 		IMqttSessionManager sessionManager = new InMemoryMqttSessionManager();
-		// 同一 client 同一 topic 多次订阅，QoS 取较大值
+		// 同一 client 同一 topic 多次订阅：新选项整体覆盖旧选项（spec 3.8.4）
 		sessionManager.addSubscribe("/a/b/c", "client1", 0);
 		sessionManager.addSubscribe("/a/b/c", "client1", 2);
 		sessionManager.addSubscribe("/a/b/c", "client1", 1);
 
 		List<Subscribe> subscribes = sessionManager.getSubscriptions("client1");
 		Assertions.assertEquals(1, subscribes.size());
-		Assertions.assertEquals(2, subscribes.get(0).getMqttQoS());
+		Assertions.assertEquals(1, subscribes.get(0).getMqttQoS());
 
-		// searchSubscribe 也应返回最大 QoS
-		Assertions.assertEquals(2, sessionManager.searchSubscribe("/a/b/c", "client1").byteValue());
+		// searchSubscribe 返回最后一次订阅的 QoS
+		Assertions.assertEquals(1, sessionManager.searchSubscribe("/a/b/c", "client1").byteValue());
 	}
 
 	@Test

@@ -55,6 +55,12 @@ public class DefaultMqttClientSession implements IMqttClientSession {
 	 * MQTT 连接成功前的待发送发布消息队列
 	 */
 	private LinkedBlockingQueue<MqttPublishMessage> pendingPublishQueue;
+	/**
+	 * 服务端声明的上行接收上限（Receive Maximum，spec 3.1.2.11.3）。
+	 * <p>
+	 * 每次连接按 CONNACK 重新初始化，服务端未声明时不做上行限流。
+	 */
+	private volatile int receiveMaximum = IMqttClientSession.DEFAULT_RECEIVE_MAXIMUM;
 
 	@Override
 	public int getPacketId() {
@@ -73,14 +79,16 @@ public class DefaultMqttClientSession implements IMqttClientSession {
 
 	@Override
 	public void removePaddingSubscribes(List<String> topicFilters) {
+		if (topicFilters == null || topicFilters.isEmpty()) {
+			return;
+		}
 		Set<Integer> needToRemove = new HashSet<>();
 		pendingSubscriptions.forEach((messageId, pendingSubscription) -> {
-			List<MqttClientSubscription> subscriptionList = pendingSubscription.getSubscriptionList();
-			if (subscriptionList != null) {
-				subscriptionList.removeIf(subscription -> topicFilters.contains(subscription.getTopicFilter()));
-			}
-			// 如果已经被删到为空
-			if (subscriptionList == null || subscriptionList.isEmpty()) {
+			// 待确认的订阅只做取消标记，保留原始请求顺序，
+			// 否则 SUBACK 的原因码会与订阅项错位（spec 3.9.3）。
+			boolean allCancelled = pendingSubscription.cancel(topicFilters);
+			// 如果已经被全部取消
+			if (allCancelled) {
 				// 停止线程
 				pendingSubscription.onSubAckReceived();
 				needToRemove.add(messageId);
@@ -187,11 +195,33 @@ public class DefaultMqttClientSession implements IMqttClientSession {
 	}
 
 	@Override
+	public int getPendingPublishCount() {
+		return pendingPublishData.size();
+	}
+
+	@Override
 	public List<MqttPendingPublish> getPendingPublishes() {
-		if (pendingPublishData.isEmpty()) {
-			return Collections.emptyList();
-		}
 		return new ArrayList<>(pendingPublishData.values());
+	}
+
+	@Override
+	public void clearPendingPublishes() {
+		pendingPublishData.clear();
+	}
+
+	@Override
+	public int getReceiveMaximum() {
+		return receiveMaximum;
+	}
+
+	@Override
+	public void setReceiveMaximum(int receiveMaximum) {
+		this.receiveMaximum = receiveMaximum > 0 ? receiveMaximum : IMqttClientSession.DEFAULT_RECEIVE_MAXIMUM;
+	}
+
+	@Override
+	public boolean hasPublishQuota() {
+		return pendingPublishData.size() < receiveMaximum;
 	}
 
 	@Override

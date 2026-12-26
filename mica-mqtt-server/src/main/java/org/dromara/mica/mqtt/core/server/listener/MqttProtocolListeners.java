@@ -52,17 +52,43 @@ public class MqttProtocolListeners {
 	}
 
 	/**
-	 * 启动监听器
+	 * 启动监听器。
+	 * <p>
+	 * 多协议逐个绑定端口，中途失败时逆序停止已经启动的监听器并释放其资源，
+	 * 避免"第二个协议绑定失败，但第一个端口仍可连上并回 CONNACK"的半启动状态。
+	 * 原始绑定异常照常抛给发起方。
+	 * </p>
 	 */
 	public void start() {
-		for (TioServer server : servers) {
-			try {
+		List<TioServer> started = new ArrayList<>();
+		TioServer failing = null;
+		try {
+			for (TioServer server : servers) {
+				failing = server;
 				server.start();
-			} catch (IOException e) {
-				String serverConfigName = server.getServerConfig().getName();
-				String message = serverConfigName + ' ' + server.getServerNode() + " start fail.";
-				throw new IllegalStateException(message, e);
+				started.add(server);
 			}
+		} catch (IOException e) {
+			String serverConfigName = failing == null ? null : failing.getServerConfig().getName();
+			for (int i = started.size() - 1; i >= 0; i--) {
+				TioServer server = started.get(i);
+				try {
+					server.stop();
+				} catch (Throwable stopError) {
+					logger.warn("{} stop after failed start error.", server.getServerConfig().getName(), stopError);
+				}
+			}
+			String message = (serverConfigName == null ? "Mqtt protocol" : serverConfigName) + " start fail, already started listeners rolled back.";
+			throw new IllegalStateException(message, e);
+		} catch (RuntimeException e) {
+			for (int i = started.size() - 1; i >= 0; i--) {
+				try {
+					started.get(i).stop();
+				} catch (Throwable stopError) {
+					logger.warn("stop after failed start error.", stopError);
+				}
+			}
+			throw e;
 		}
 	}
 

@@ -16,6 +16,7 @@
 
 package org.dromara.mica.mqtt.core.client;
 
+import net.dreamlu.mica.net.client.ClientChannelContext;
 import net.dreamlu.mica.net.client.DefaultTioClientListener;
 import net.dreamlu.mica.net.client.TioClient;
 import net.dreamlu.mica.net.core.ChannelContext;
@@ -51,6 +52,7 @@ public class MqttClientAioListener extends DefaultTioClientListener {
 	 */
 	private final boolean connAckTimeoutEnabled;
 	private TioClient tioClient;
+	private MqttClient mqttClient;
 
 	public MqttClientAioListener(MqttClientCreator clientCreator) {
 		this(clientCreator, true);
@@ -67,10 +69,23 @@ public class MqttClientAioListener extends DefaultTioClientListener {
 		this.tioClient = tioClient;
 	}
 
+	/**
+	 * 设置客户端实例，用于记录连接上下文（无参重连时复用）。
+	 *
+	 * @param mqttClient MqttClient
+	 */
+	void setMqttClient(MqttClient mqttClient) {
+		this.mqttClient = mqttClient;
+	}
+
 	@Override
 	public void onAfterConnected(ChannelContext context, boolean isConnected, boolean isReconnect) {
 		logger.info("MqttClient onAfterConnected context:{} isConnected:{} isReconnect:{}", context, isConnected, isReconnect);
 		if (isConnected) {
+			// 记录连接上下文：断开后 getContext() 拿不到，无参重连要靠它发起新连接
+			if (mqttClient != null && context instanceof ClientChannelContext) {
+				mqttClient.rememberContext((ClientChannelContext) context);
+			}
 			// Topic Alias 映射的生命周期是网络连接，而不是 MQTT session。
 			// 在收到本次连接的 CONNACK 前保持禁用，避免复用旧连接的空 topic 消息。
 			clientCreator.getTopicAliasManager().reset(0);

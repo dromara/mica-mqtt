@@ -39,6 +39,7 @@ import org.dromara.mica.mqtt.broker.rule.ext.template.AlertCenter;
 import org.dromara.mica.mqtt.broker.rule.ext.template.AlertNotifierFactory;
 import org.dromara.mica.mqtt.broker.rule.ext.template.TemplateActionFactory;
 import org.dromara.mica.mqtt.broker.rule.ext.template.TemplateServices;
+import org.dromara.mica.mqtt.broker.rule.loader.RuleLoader;
 import org.dromara.mica.mqtt.broker.rule.matcher.RuleMatcherFactory;
 import org.dromara.mica.mqtt.broker.rule.store.InMemoryRuleStore;
 import org.dromara.mica.mqtt.codec.MqttQoS;
@@ -49,6 +50,7 @@ import org.dromara.mica.mqtt.core.server.func.MqttFunctionManager;
 import org.dromara.mica.mqtt.core.server.func.MqttFunctionMessageListener;
 import org.dromara.mica.mqtt.core.server.session.IMqttSessionManager;
 import org.dromara.mica.mqtt.core.server.session.InMemoryMqttSessionManager;
+import org.dromara.mica.mqtt.core.server.store.IMqttMessageStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -92,6 +94,11 @@ public class MqttClusterBrokerCreator {
 	private RuleManager ruleManager;
 	private RuleEngine ruleEngine;
 	private TemplateServices templateServices;
+	/**
+	 * 启动前登记的规则加载器：在引擎首次 start 之前装进 RuleManager，
+	 * 保证 loadAll 与 setListener 各执行一次。
+	 */
+	private final List<RuleLoader> ruleLoaders = new ArrayList<>();
 
 	/**
 	 * 已装配好的服务端：保证 {@link #build()} 幂等，重复调用不会重复注册流水线处理器。
@@ -287,6 +294,10 @@ public class MqttClusterBrokerCreator {
 		}
 		RuleManager rm = new RuleManager();
 		rm.setRuleStore(new InMemoryRuleStore());
+		// 启动前登记的加载器必须在首次 start 之前装好，否则 start 的幂等开关会把它们挡住
+		for (RuleLoader loader : ruleLoaders) {
+			rm.addLoader(loader);
+		}
 		loadRuleSpi(rm);
 		this.ruleManager = rm;
 
@@ -483,15 +494,14 @@ public class MqttClusterBrokerCreator {
 			);
 		}
 
-		if (serverCreator.getMessageStore() != null) {
-			ClusterMqttMessageStore clusterMessageStore = new ClusterMqttMessageStore(
-				serverCreator.getMessageStore(), clusterManager
-			);
-			if (clusterStorage != null) {
-				clusterMessageStore.setRetainIndex(clusterStorage.getRetainIndex());
-			}
-			serverCreator.messageStore(clusterMessageStore);
+		// 消息存储必须在这里包装：默认的内存实现在 build 阶段才创建，
+		// 只包装已存在的存储会让「默认组」不参与集群复制（保留消息与遗嘱只留在本节点）。
+		IMqttMessageStore messageStore = serverCreator.getOrCreateMessageStore();
+		ClusterMqttMessageStore clusterMessageStore = new ClusterMqttMessageStore(messageStore, clusterManager);
+		if (clusterStorage != null) {
+			clusterMessageStore.setRetainIndex(clusterStorage.getRetainIndex());
 		}
+		serverCreator.messageStore(clusterMessageStore);
 
 		ClusterMqttConnectStatusListener clusterConnectStatusListener = new ClusterMqttConnectStatusListener(
 			serverCreator.getConnectStatusListener(), clusterManager
@@ -573,6 +583,24 @@ public class MqttClusterBrokerCreator {
 	 */
 	public RuleManager getRuleManager() {
 		return ruleManager;
+	}
+
+	/**
+	 * 登记规则加载器，必须在 {@link #start()} 之前调用。
+	 * <p>
+	 * 加载器会在规则引擎首次启动时执行 {@code loadAll()} 并注册热加载监听，各一次。
+	 * 也支持启动后通过 {@link RuleManager#addLoader(RuleLoader)} 动态添加，
+	 * 后者会由管理器立即安装一次。
+	 * </p>
+	 *
+	 * @param loader 规则加载器
+	 * @return this
+	 */
+	public MqttClusterBrokerCreator addRuleLoader(RuleLoader loader) {
+		if (loader != null && !ruleLoaders.contains(loader)) {
+			ruleLoaders.add(loader);
+		}
+		return this;
 	}
 
 	/**

@@ -39,7 +39,9 @@ public class MessageListenerHandler implements MqttPublishPipelineHandler {
 
 	@Override
 	public boolean handle(PublishContext context) {
-		if (messageListener == null) {
+		// 服务端 API 发起的发布不触发消息监听器：监听器代表「客户端上行消息」，
+		// 规则动作的 publish 若再次触发监听器会形成循环。
+		if (messageListener == null || context.isServerInitiated()) {
 			return true;
 		}
 		try {

@@ -42,6 +42,11 @@ public class SessionMigratedNotifyMessage implements ClusterMessage {
 	private String clientId;
 	private String newOwnerNodeId;
 	private String previousOwnerNodeId;
+	/**
+	 * 是否丢弃旧会话：客户端声明新建会话（Clean Start = 1）时为 true，
+	 * 各节点不再保留该客户端的订阅副本（spec 3.1.2.11.2）。
+	 */
+	private boolean discardSession;
 
 	@Override
 	public ClusterMessageType getType() {
@@ -53,6 +58,9 @@ public class SessionMigratedNotifyMessage implements ClusterMessage {
 		headers.put(ClusterMessageSerializer.HEADER_CLIENT_ID, clientId);
 		headers.put(ClusterMessageSerializer.HEADER_NODE_ID, newOwnerNodeId);
 		headers.put("previousNode", previousOwnerNodeId == null ? "" : previousOwnerNodeId);
+		if (discardSession) {
+			headers.put("discardSession", "1");
+		}
 	}
 
 	@Override
@@ -66,6 +74,15 @@ public class SessionMigratedNotifyMessage implements ClusterMessage {
 		this.newOwnerNodeId = message.getHeader(ClusterMessageSerializer.HEADER_NODE_ID);
 		String prev = message.getHeader("previousNode");
 		this.previousOwnerNodeId = (prev == null || prev.isEmpty()) ? null : prev;
+		this.discardSession = "1".equals(message.getHeader("discardSession"));
+	}
+
+	public boolean isDiscardSession() {
+		return discardSession;
+	}
+
+	public void setDiscardSession(boolean discardSession) {
+		this.discardSession = discardSession;
 	}
 
 	public String getClientId() {

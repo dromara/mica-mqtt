@@ -22,6 +22,7 @@ import org.dromara.mica.mqtt.codec.message.builder.MqttSubscriptionOption;
 import org.dromara.mica.mqtt.core.common.MqttPendingPublish;
 import org.dromara.mica.mqtt.core.common.MqttPendingQos2Publish;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -30,6 +31,11 @@ import java.util.List;
  * @author L.cm
  */
 public interface IMqttClientSession {
+
+	/**
+	 * 服务端未声明 Receive Maximum 时的上限，即不做上行限流（spec 3.1.2.11.3）。
+	 */
+	int DEFAULT_RECEIVE_MAXIMUM = 65535;
 
 	/**
 	 * 获取 packetId
@@ -190,14 +196,57 @@ public interface IMqttClientSession {
 	MqttPendingPublish removePendingPublish(int messageId);
 
 	/**
-	 * 获取所有未确认的 QoS1/2 发布消息。
+	 * 当前连接上尚未收到终态确认的 QoS1/QoS2 发布数量。
+	 *
+	 * @return 在途发布数量
+	 */
+	default int getPendingPublishCount() {
+		return 0;
+	}
+
+	/**
+	 * 获取所有未确认的 QoS1/2 发布消息（会话恢复时按原序续传）。
 	 * <p>
 	 * 断线重连时用于补发：已发出但未收到 PUBACK/PUBCOMP 的消息不能随旧连接一起消失，
 	 * 否则这些消息会永久丢失（spec 4.4 要求重新发送未确认的 PUBLISH）。
 	 *
 	 * @return 未确认的发布消息列表，不会为 null
 	 */
-	List<MqttPendingPublish> getPendingPublishes();
+	default List<MqttPendingPublish> getPendingPublishes() {
+		return Collections.emptyList();
+	}
+
+	/**
+	 * 清空在途的 QoS1/QoS2 发布记录（服务端未恢复会话时，旧交换直接结束）。
+	 */
+	default void clearPendingPublishes() {
+	}
+
+	/**
+	 * 获取服务端声明的上行接收上限（Receive Maximum，spec 3.1.2.11.3）。
+	 *
+	 * @return 接收上限
+	 */
+	default int getReceiveMaximum() {
+		return DEFAULT_RECEIVE_MAXIMUM;
+	}
+
+	/**
+	 * 设置服务端声明的上行接收上限，每次连接按 CONNACK 重新初始化。
+	 *
+	 * @param receiveMaximum 接收上限
+	 */
+	default void setReceiveMaximum(int receiveMaximum) {
+	}
+
+	/**
+	 * 上行窗口是否还有余量。
+	 *
+	 * @return 是否还能继续发送 QoS1/QoS2 消息
+	 */
+	default boolean hasPublishQuota() {
+		return true;
+	}
 
 	/**
 	 * 添加 qos2 过程消息

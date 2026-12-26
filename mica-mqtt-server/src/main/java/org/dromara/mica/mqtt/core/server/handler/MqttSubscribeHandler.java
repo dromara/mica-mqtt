@@ -31,6 +31,7 @@ import org.dromara.mica.mqtt.codec.message.builder.MqttSubscriptionOption;
 import org.dromara.mica.mqtt.codec.message.properties.MqttSubscribeProperties;
 import org.dromara.mica.mqtt.codec.message.builder.MqttSubscriptionOption.RetainedHandlingPolicy;
 import org.dromara.mica.mqtt.codec.message.builder.MqttTopicSubscription;
+import org.dromara.mica.mqtt.codec.properties.MqttProperties;
 import org.dromara.mica.mqtt.core.common.MqttPendingPublish;
 import org.dromara.mica.mqtt.core.common.TopicFilter;
 import org.dromara.mica.mqtt.core.common.TopicFilterType;
@@ -40,6 +41,7 @@ import org.dromara.mica.mqtt.core.server.auth.IMqttServerSubscribeValidator;
 import org.dromara.mica.mqtt.core.server.event.IMqttSessionListener;
 import org.dromara.mica.mqtt.core.server.model.Message;
 import org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry;
+import org.dromara.mica.mqtt.core.server.model.Subscribe;
 import org.dromara.mica.mqtt.core.server.session.IMqttSessionManager;
 import org.dromara.mica.mqtt.core.server.store.IMqttMessageStore;
 import org.dromara.mica.mqtt.core.util.TopicUtil;
@@ -91,7 +93,7 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 		List<MqttTopicSubscription> topicSubscriptionList = message.payload().topicSubscriptions();
 		List<MqttSubAckReasonCode> reasonCodeList = new ArrayList<>();
 		List<String> subscribedTopicList = new ArrayList<>();
-		List<String> retainTopicList = new ArrayList<>();
+		List<Subscribe> retainSubscribeList = new ArrayList<>();
 		boolean enableSubscribeValidator = subscribeValidator != null;
 		boolean isMqtt5 = MqttCodecUtil.isMqtt5(context);
 		for (MqttTopicSubscription subscription : topicSubscriptionList) {
@@ -126,7 +128,9 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 					mqttQoS.value(), noLocal, option.isRetainAsPublished(), option.retainHandling().value(),
 					subscribeSubscriptionId);
 				if (shouldSendRetainedMessage(option.retainHandling(), newSubscription)) {
-					retainTopicList.add(topicFilter);
+					// 保留消息按本次订阅的 QoS 与 Subscription Identifier 补发
+					retainSubscribeList.add(new Subscribe(topicFilter, clientId, mqttQoS.value(), noLocal,
+						option.isRetainAsPublished(), option.retainHandling().value(), subscribeSubscriptionId));
 				}
 				logger.info("Subscribe - clientId:{} topicFilter:{} mqttQoS:{} noLocal:{} retainAsPublished:{} retainHandling:{} subscriptionId:{} packetId:{}",
 					clientId, topicFilter, mqttQoS, noLocal, option.isRetainAsPublished(), option.retainHandling(), subscribeSubscriptionId, packetId);
@@ -139,9 +143,9 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 			.build();
 		boolean result = Tio.send(context, subAckMessage);
 		logger.info("Subscribe - SubAck send clientId:{} subscribedTopicList:{} packetId:{} result:{}", clientId, subscribedTopicList, packetId, result);
-		for (String topic : retainTopicList) {
+		for (Subscribe subscribe : retainSubscribeList) {
 			// 只有成功写入 session 的订阅才触发保留消息补发，失败项不能收到 retained publish。
-			executor.submit(() -> sendRetainMessage(context, topic));
+			executor.submit(() -> sendRetainMessage(context, subscribe));
 		}
 	}
 
@@ -212,14 +216,24 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 		return value;
 	}
 
-	private void sendRetainMessage(ChannelContext context, String topic) {
+	private void sendRetainMessage(ChannelContext context, Subscribe subscribe) {
+		String topic = subscribe.getTopicFilter();
 		List<Message> retainMessageList = messageStore.getRetainMessage(topic);
 		if (retainMessageList == null || retainMessageList.isEmpty()) {
 			return;
 		}
 		String clientId = context.getBsId();
+		int subQos = subscribe.getMqttQoS();
 		for (Message retainMessage : retainMessageList) {
-			MqttQoS mqttQoS = MqttQoS.valueOf(retainMessage.getQos());
+			MqttQoS publishQoS = MqttQoS.valueOf(retainMessage.getQos());
+			// spec 3.3.1：实际投递 QoS 取发布 QoS 与订阅 QoS 的较小值
+			MqttQoS mqttQoS = publishQoS.value() > subQos ? MqttQoS.valueOf(subQos) : publishQoS;
+			// 按当前订阅与连接重建属性：剥离发布端的 Topic Alias、按已过时间扣减有效期，过期不再补发
+			MqttProperties properties = rewriteRetainProperties(context, retainMessage, subscribe.getSubscriptionId());
+			if (properties == null) {
+				logger.debug("Subscribe - RetainMessage expired, skip clientId:{} topic:{}", clientId, retainMessage.getTopic());
+				continue;
+			}
 			boolean isHighLevelQoS = MqttQoS.QOS1 == mqttQoS || MqttQoS.QOS2 == mqttQoS;
 			int messageId = isHighLevelQoS ? sessionManager.getPacketId(clientId) : -1;
 			MqttPublishMessage publishMessage = MqttPublishMessage.builder()
@@ -228,25 +242,52 @@ public class MqttSubscribeHandler extends AbstractMqttMessageHandler {
 				.qos(mqttQoS)
 				.retained(true)
 				.messageId(messageId)
-				.properties(retainMessage.getProperties())
+				.properties(properties)
 				.build();
 			if (isHighLevelQoS) {
 				MqttPendingPublish pendingPublish = new MqttPendingPublish(publishMessage, mqttQoS);
 				pendingPublish.setRetryPolicy(
 					serverCreator.getPublishRetryCount(), serverCreator.getPublishRetryIntervalSecs());
 				if (!sessionManager.tryAddPendingPublish(clientId, messageId, pendingPublish)) {
-					sessionManager.addPendingPublishBacklog(clientId,
-						new PublishBacklogEntry(
-							retainMessage.getTopic(), retainMessage.getPayload(), mqttQoS,
-							mqttQoS.value(), true, retainMessage.getProperties()));
+					PublishBacklogEntry entry = new PublishBacklogEntry(
+						retainMessage.getTopic(), retainMessage.getPayload(), mqttQoS,
+						mqttQoS.value(), true, properties);
+					if (!sessionManager.tryAddPendingPublishBacklog(clientId, entry)) {
+						logger.warn("Subscribe - RetainMessage rejected, backlog full clientId:{} topic:{}", clientId, retainMessage.getTopic());
+					}
 					continue;
 				}
-				pendingPublish.startPublishRetransmissionTimer(taskService, context);
+				// MQTT 5 不在同一连接上按定时器重复发 PUBLISH（spec 4.4）
+				if (!MqttCodecUtil.isMqtt5(context)) {
+					pendingPublish.startPublishRetransmissionTimer(taskService, context);
+				}
 			}
 			boolean result = Tio.send(context, publishMessage);
 			logger.debug("Subscribe - RetainMessage send clientId:{} topic:{} qos:{} messageId:{} result:{}",
 				clientId, retainMessage.getTopic(), mqttQoS, messageId, result);
 		}
+	}
+
+	/**
+	 * 按当前订阅与连接重建保留消息的属性。
+	 * <p>
+	 * 保留消息存的是发布端快照：其中的 Topic Alias 属于发布连接，不能直接转发给订阅者；
+	 * Message Expiry Interval 要按已过时间扣减。过期返回 {@code null}，不再补发。
+	 */
+	private MqttProperties rewriteRetainProperties(ChannelContext context, Message retainMessage, int subscriptionId) {
+		MqttProperties properties = retainMessage.getProperties();
+		if (mqttServer == null || properties == null || properties.isEmpty()) {
+			// 没有属性可重写：3.x 客户端或未携带属性的消息，直接原样下发（不是过期）
+			return MqttProperties.NO_PROPERTIES;
+		}
+		properties = mqttServer.rewriteProperties(retainMessage.getTopic(), properties,
+			retainMessage.getPublishReceivedAt(), retainMessage.getTimestamp());
+		if (properties == null) {
+			// 消息已过期，不再补发
+			return null;
+		}
+		// 回带本次命中的 Subscription Identifier（spec 3.3.2.3.5）
+		return mqttServer.resolveSubscriptionProperties(context, properties, subscriptionId);
 	}
 
 	private void publishSubscribedEvent(ChannelContext context, String clientId, String topicFilter, MqttQoS mqttQoS) {

@@ -140,11 +140,11 @@ class TrieTopicManagerTest {
 		Assertions.assertTrue(topicManager.addSubscribe(topicFilter, "client1", 1, true, true, 1));
 		Assertions.assertFalse(topicManager.addSubscribe(topicFilter, "client1", 2, false, false, 2));
 
-		// 合并语义：QoS 取 max、noLocal/retainAsPublished 取或、retainHandling 取 max
+		// 覆盖语义：同一 client 同一过滤器重复订阅，新选项整体覆盖旧选项（spec 3.8.4）
 		Subscribe subscription = topicManager.getSubscriptions("client1").get(0);
 		Assertions.assertEquals(2, subscription.getMqttQoS());
-		Assertions.assertTrue(subscription.isNoLocal());
-		Assertions.assertTrue(subscription.isRetainAsPublished());
+		Assertions.assertFalse(subscription.isNoLocal());
+		Assertions.assertFalse(subscription.isRetainAsPublished());
 		Assertions.assertEquals(2, subscription.getRetainHandling());
 	}
 
@@ -285,6 +285,66 @@ class TrieTopicManagerTest {
 		topicManager.removeSubscribe("client1");
 		subscriptions = topicManager.getSubscriptions("client1");
 		Assertions.assertTrue(subscriptions.isEmpty());
+	}
+
+	/**
+	 * 多级通配符 # 匹配零个层级：{@code a/+/#} 需要匹配 {@code a/b}。
+	 */
+	@Test
+	void testMultiLevelWildcardMatchesZeroLevel() {
+		Assertions.assertTrue(match("a/+/#", "a/b"));
+		Assertions.assertTrue(match("a/+/#", "a/b/c"));
+		Assertions.assertTrue(match("/+/#", "/test"));
+		Assertions.assertTrue(match("+/#", "a"));
+		// 层级数依然要对得上
+		Assertions.assertFalse(match("a/+/#", "a"));
+	}
+
+	@Test
+	void mergeRetainHandlingTakesStricterTier() {
+		// 同一 client 多条订阅命中同一 topic 时，retainHandling 应取更严格档位，与合并顺序无关
+		for (int order = 0; order < 2; order++) {
+			TrieTopicManager mgr = new TrieTopicManager();
+			String strictFilter = order == 0 ? "a/#" : "a/+";
+			String looseFilter = order == 0 ? "a/+" : "a/#";
+			mgr.addSubscribe(new TopicFilter(strictFilter), "c1", 1, false, false, 2);
+			mgr.addSubscribe(new TopicFilter(looseFilter), "c1", 1, false, false, 0);
+			List<Subscribe> subs = mgr.searchSubscribe("a/b");
+			Assertions.assertEquals(1, subs.size());
+			Assertions.assertEquals(2, subs.get(0).getRetainHandling(), "order=" + order);
+		}
+	}
+
+	@Test
+	void subscriptionIdReturnedOnSubscribeSearch() {
+		// 精确订阅：searchSubscribe 应回带 subscriptionId
+		TrieTopicManager exact = new TrieTopicManager();
+		exact.addSubscribe(new TopicFilter("a/b"), "c1", 1, false, false, 0, 77);
+		List<Subscribe> exactSubs = exact.searchSubscribe("a/b");
+		Assertions.assertEquals(1, exactSubs.size());
+		Assertions.assertEquals(77, exactSubs.get(0).getSubscriptionId());
+
+		// 通配订阅与共享订阅同样回带
+		TrieTopicManager wild = new TrieTopicManager();
+		wild.addSubscribe(new TopicFilter("a/+"), "c1", 1, false, false, 0, 88);
+		wild.addSubscribe(new TopicFilter("$share/g/a/+"), "c2", 1, false, false, 0, 99);
+		List<Subscribe> wildSubs = wild.searchSubscribe("a/b");
+		Assertions.assertEquals(2, wildSubs.size());
+		for (Subscribe sub : wildSubs) {
+			int expected = "c1".equals(sub.getClientId()) ? 88 : 99;
+			Assertions.assertEquals(expected, sub.getSubscriptionId(), "clientId=" + sub.getClientId());
+		}
+		Assertions.assertEquals(88, wild.getSubscriptions("c1").get(0).getSubscriptionId());
+	}
+
+	@Test
+	void clearRemovesSubscriptionIds() {
+		TrieTopicManager mgr = new TrieTopicManager();
+		mgr.addSubscribe(new TopicFilter("a/+"), "c1", 1, false, false, 0, 99);
+		Assertions.assertEquals(99, mgr.getSubscriptionId("a/+", "c1"));
+		mgr.clear();
+		Assertions.assertEquals(0, mgr.getSubscriptionId("a/+", "c1"));
+		Assertions.assertTrue(mgr.searchSubscribe("a/b").isEmpty());
 	}
 
 }

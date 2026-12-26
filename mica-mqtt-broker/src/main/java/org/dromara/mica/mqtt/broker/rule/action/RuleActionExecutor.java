@@ -37,8 +37,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 不被慢后端（HTTP / MQTT）阻塞。
  * </p>
  * <p>
- * 拒绝策略为 {@link ThreadPoolExecutor.CallerRunsPolicy}：队列满时由提交方
- * （IO 线程）自己执行，起到天然背压作用，且不会出现任务被丢弃。
+ * 饱和时显式拒绝（{@link ThreadPoolExecutor.AbortPolicy}），绝不在提交线程
+ * （t-io IO 线程）上执行动作：慢后端会把 IO 线程堵住，且超时看门狗来不及介入。
+ * 调用方捕获 {@link java.util.concurrent.RejectedExecutionException} 后按规则维度
+ * 记录一次失败，使饱和可观测。
  * </p>
  *
  * @author L.cm
@@ -96,7 +98,7 @@ public class RuleActionExecutor implements AutoCloseable {
 			core, max, 60L, TimeUnit.SECONDS,
 			new ArrayBlockingQueue<>(queue),
 			new NamedThreadFactory(),
-			new ThreadPoolExecutor.CallerRunsPolicy());
+			new ThreadPoolExecutor.AbortPolicy());
 		this.watchdog = Executors.newSingleThreadScheduledExecutor(new NamedThreadFactory(POOL_NAME + "-watchdog"));
 		logger.info("Rule action pool started: core={}, max={}, queue={}", core, max, queue);
 	}

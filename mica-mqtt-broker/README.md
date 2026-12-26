@@ -154,9 +154,15 @@ rules.addRule(Rule.builder()
 ### 规则文件加载
 
 ```java
-// JSON / YAML 规则文件，文件变化后自动热加载
-rules.addLoader(new YamlRuleLoader(Paths.get("rules.yml")));
-rules.start();
+// JSON / YAML 规则文件，文件变化后自动热加载。
+// 在 start() 之前登记，加载器会在引擎首次启动时 loadAll + setListener 各一次。
+MqttClusterBrokerCreator creator = MqttBroker.create()
+    .clusterConfig(new MqttClusterConfig().enabled(true).clusterPort(9001))
+    .addRuleLoader(new YamlRuleLoader(Paths.get("rules.yml")));
+MqttServer server = creator.start();
+
+// 也可在启动后动态添加，此时 RuleManager 会立即安装这一个加载器：
+creator.getRuleManager().addLoader(new JsonRuleLoader(Paths.get("more-rules.json")));
 ```
 
 YAML 格式：

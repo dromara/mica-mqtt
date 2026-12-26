@@ -212,6 +212,11 @@ public class MqttFunctionManager {
 			// 最后一位为 +
 			if (index == topicPartLen) {
 				listenerList.addAll(nodeOne.listeners);
+				// 同时收集末尾 # 子节点，如 filter "a/+/#" 匹配 topic "a/b"（# 匹配零个层级）
+				Node oneMore = nodeOne.findNodeByPart(TopicUtil.TOPIC_WILDCARDS_MORE);
+				if (oneMore != null) {
+					listenerList.addAll(oneMore.listeners);
+				}
 			} else {
 				searchListenerRecursively(nodeOne, listenerList, topicParts, index + 1);
 			}

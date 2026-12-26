@@ -39,7 +39,7 @@ import java.util.function.BooleanSupplier;
 /**
  * 客户端断线重连后补发未确认 QoS1/2 消息的集成测试。
  * <p>
- * 用裸 socket 搭一个极简 broker：回 CONNACK、按需回 PUBREC，
+ * 用裸 socket 搭一个极简 broker：回 CONNACK（Session Present=1，客户端据此续传在途消息）、按需回 PUBREC，
  * 但**从不回 PUBACK / PUBCOMP**，用来制造"已发出但未确认"的消息。
  * <ul>
  *     <li>QoS1：未收到 PUBACK 的消息，重连后应重发 PUBLISH 并置 DUP=1，packetId 不变；</li>
@@ -324,7 +324,8 @@ class MqttClientPendingPublishResendTest {
 		}
 
 		private static void writeConnAck(OutputStream outputStream) throws IOException {
-			outputStream.write(new byte[]{0x20, 0x03, 0x00, 0x00, 0x00});
+			// Session Present=1：客户端据此在重连后续传未确认的在途消息（Session Present=0 会结束旧交换）
+			outputStream.write(new byte[]{0x20, 0x03, 0x01, 0x00, 0x00});
 			outputStream.flush();
 		}
 

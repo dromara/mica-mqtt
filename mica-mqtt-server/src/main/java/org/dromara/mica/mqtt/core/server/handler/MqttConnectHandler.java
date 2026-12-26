@@ -24,22 +24,16 @@ import net.dreamlu.mica.net.utils.hutool.StrUtil;
 import net.dreamlu.mica.net.utils.timer.TimerTaskService;
 import org.dromara.mica.mqtt.codec.MqttCodecUtil;
 import org.dromara.mica.mqtt.codec.MqttMessageType;
-import org.dromara.mica.mqtt.codec.MqttQoS;
 import org.dromara.mica.mqtt.codec.MqttVersion;
 import org.dromara.mica.mqtt.codec.codes.MqttConnectReasonCode;
 import org.dromara.mica.mqtt.codec.message.MqttConnectMessage;
 import org.dromara.mica.mqtt.codec.message.MqttConnAckMessage;
 import org.dromara.mica.mqtt.codec.message.MqttMessage;
-import org.dromara.mica.mqtt.codec.message.MqttPublishMessage;
 import org.dromara.mica.mqtt.codec.message.header.MqttConnectVariableHeader;
-import org.dromara.mica.mqtt.codec.message.header.MqttFixedHeader;
-import org.dromara.mica.mqtt.codec.message.header.MqttMessageIdVariableHeader;
 import org.dromara.mica.mqtt.codec.message.payload.MqttConnectPayload;
 import org.dromara.mica.mqtt.codec.message.properties.MqttConnectProperties;
 import org.dromara.mica.mqtt.codec.message.properties.MqttConnAckProperties;
 import org.dromara.mica.mqtt.codec.message.properties.MqttWillPublishProperties;
-import org.dromara.mica.mqtt.codec.properties.MqttPropertyType;
-import org.dromara.mica.mqtt.core.common.MqttPendingPublish;
 import org.dromara.mica.mqtt.core.server.MqttServerCreator;
 import org.dromara.mica.mqtt.core.server.MqttServerProperties;
 import org.dromara.mica.mqtt.core.server.auth.IMqttServerAuthHandler;
@@ -156,16 +150,22 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 		// spec 3.2.2.1.1 Session Present：
 		//   Clean Start = true  → Session Present = 0
 		//   Clean Start = false → 服务端已存在该 ClientID 的 session 时为 1，否则为 0
-		// 判定时机必须在互踢 / cleanSession 之前，否则旧 session 状态会被清掉。
+		// 判定依据是"会话是否真的存在且本次继续沿用"，
+		// 不能因为有同 clientId 的旧连接在线就报 1 —— 那会把新建会话说成恢复会话。
 		boolean cleanStart = variableHeader.isCleanStart();
-		boolean sessionPresent = !cleanStart
-			&& (sessionManager.hasSession(uniqueId) || otherContext != null);
+		boolean sessionPresent = !cleanStart && sessionManager.hasSession(uniqueId);
 		if (otherContext != null) {
+			// 互踢：只关闭旧连接，不动会话状态。
+			// 旧会话的订阅、在途消息要留给新连接恢复，否则 CONNACK 报 Session Present=1
+			// 而订阅已被清空，客户端看起来"连上了却收不到消息"。
 			Tio.unbindBsId(otherContext);
-			cleanSession(uniqueId);
 			String remark = String.format("uniqueId:[%s] clientId:[%s] 被踢出，请检查是否有相同 clientId 互踢，新 contextId:[%s]",
 				uniqueId, clientId, context.getId());
 			Tio.remove(otherContext, remark, ChannelContext.CloseCode.KICK_EACH_OTHER);
+			if (cleanStart) {
+				// 本次声明新建会话：旧会话状态整体丢弃（spec 3.1.2.11.2）
+				cleanSession(uniqueId);
+			}
 		} else if (cleanStart) {
 			// Clean Start=true 无条件丢弃旧会话状态（覆盖「旧连接已断开、仅残留会话」的情况）。
 			// spec 3.1.2.4: MQTT 3.x 的 Clean Session 与 MQTT 5 的 Clean Start 位置不同，但语义一致。
@@ -190,8 +190,12 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 			// Server Keep Alive 是服务端在 CONNACK 下发的覆盖值，客户端 CONNECT 中不会携带该属性。
 			serverKeepAliveSeconds = configuredKeepAlive;
 		}
+		// 正的协商值一律按连接写入原始时长（spec 3.1.2.10）：
+		// 不能因为恰好等于全局默认值（如 120 秒）就跳过覆盖 —— 那样会走全局
+		// heartbeatTimeout × 系数的判断，在本应是 120 秒时提前断开。
+		// 底层 mica-net 仍按其既有系数换算，全局配置的语义保持独立。
 		long keepAliveTimeout = keepAliveSeconds * KEEP_ALIVE_UNIT;
-		if (keepAliveSeconds > 0 && heartbeatTimeout != keepAliveTimeout) {
+		if (keepAliveSeconds > 0) {
 			context.setHeartbeatTimeout(keepAliveTimeout);
 		}
 		// mqtt 5.0 Server Keep Alive：当服务端实际接管心跳时，覆盖 heartbeatTimeout
@@ -207,6 +211,10 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 		// Session Present 标志已在互踢逻辑前按 spec 3.2.2.1.1 计算并用于 CONNACK。
 		// 8. 存储遗嘱消息
 		boolean willFlag = variableHeader.isWillFlag();
+		// spec 3.1.3.5.3：本次 CONNECT 声明的遗嘱会覆盖该 clientId 之前登记的遗嘱，
+		// 未声明遗嘱时也要清掉旧遗嘱，否则会在本次异常断开时被误发。
+		// 同时撤销上一次离线期间挂起的延迟遗嘱任务（客户端在延迟窗口内重连）。
+		willDelayScheduler.cancel(uniqueId);
 		if (willFlag) {
 			Message willMessage = new Message();
 			willMessage.setMessageType(MessageType.DOWN_STREAM);
@@ -224,10 +232,11 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 			willMessage.setPeerHost(clientNode.getPeerHost());
 			willMessage.setNode(serverCreator.getNodeName());
 			messageStore.addWillMessage(uniqueId, willMessage);
-			// MQTT 5.0 Will Delay Interval（spec 3.1.3.5）：仅当 Session Expiry Interval >= Will Delay Interval
-			// 时才延迟发送；否则按"立即 Will"流程处理。
-			// 仅对 MQTT 5 校验，3.x 客户端没有 WillDelayInterval 属性。
-			scheduleWillDelayIfNeeded(context, uniqueId, variableHeader, payload);
+			// MQTT 5.0 Will Delay Interval（spec 3.1.3.5）：这里只登记延迟时长，
+			// 真正的定时任务在连接断开时启动——延迟从网络连接关闭时才开始计时。
+			prepareWillDelay(context, uniqueId, payload);
+		} else {
+			messageStore.clearWillMessage(uniqueId);
 		}
 		// 9. 返回 ack
 		connAckByReturnCode(clientId, uniqueId, context, MqttConnectReasonCode.CONNECTION_ACCEPTED,
@@ -256,24 +265,18 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 	}
 
 	/**
-	 * MQTT 5.0 Will Delay Interval 调度（spec 3.1.3.5）。
+	 * MQTT 5.0 Will Delay Interval 登记（spec 3.1.3.5）。
 	 * <p>
 	 * 规则：
 	 * <ol>
-	 *     <li>仅当 {@code Will Delay Interval > 0} 且 {@code Session Expiry Interval >= Will Delay Interval}
-	 *         时才调度延迟发送；否则走"立即 Will"流程（{@code MqttServerAioListener.onBeforeClose} 处理）。</li>
-	 *     <li>当 {@code Will Delay Interval} 大于本端最大允许延迟（4 字节 unsigned）时，截断到 0xFFFFFFFF。</li>
-	 *     <li>任务到期后：
-	 *         <ul>
-	 *             <li>若 {@code messageStore.getWillMessage(clientId)} 仍存在，发送 Will 并清理；</li>
-	 *             <li>若已被清理（说明客户端在延迟窗口内成功重连），跳过发送（spec 3.1.3.5.3）。</li>
-	 *         </ul>
-	 *     </li>
+	 *     <li>仅 MQTT 5.0 客户端有 Will Delay Interval 属性，3.x 客户端直接走"立即 Will"流程；</li>
+	 *     <li>这里只登记延迟时长，不启动定时任务：spec 规定延迟从网络连接关闭时开始计时，
+	 *         若在 CONNECT 时就计时，连接存活超过延迟时长后遗嘱会在客户端仍在线时被提前发布；</li>
+	 *     <li>真正的定时任务由断开流程（{@code MqttServerAioListener#onBeforeClose}）启动，
+	 *         届时取"延迟到期"与"会话结束"中较早者。</li>
 	 * </ol>
-	 * 3.x 客户端没有 willDelayInterval 属性，会走到"立即 Will"路径，行为不变。
 	 */
-	private void scheduleWillDelayIfNeeded(ChannelContext context, String uniqueId,
-										  MqttConnectVariableHeader variableHeader, MqttConnectPayload payload) {
+	private void prepareWillDelay(ChannelContext context, String uniqueId, MqttConnectPayload payload) {
 		if (!MqttCodecUtil.isMqtt5(context)) {
 			return;
 		}
@@ -282,34 +285,10 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 		if (willDelayInterval == null || willDelayInterval <= 0) {
 			return;
 		}
-		// Session Expiry Interval 在 CONNECT 级别 properties 中
-		Integer sessionExpiryInterval = variableHeader.properties().<Integer>getPropertyValue(MqttPropertyType.SESSION_EXPIRY_INTERVAL);
-		// spec 3.1.3.5: 仅当 sessionExpiry >= willDelayInterval 时延迟发送。
-		// 未声明 Session Expiry Interval 时按 0 处理，立即发送。
-		if (sessionExpiryInterval == null || sessionExpiryInterval < willDelayInterval) {
-			logger.debug("Will Delay Interval {} ignored: Session Expiry Interval {} < willDelayInterval",
-				willDelayInterval, sessionExpiryInterval);
-			return;
-		}
 		// 4 字节 unsigned 上限保护（虽然 spec 允许 0xFFFFFFFF，但保险起见用 long 防止溢出）
 		long delayMillis = willDelayInterval.longValue() & 0xFFFFFFFFL;
-		// 取消可能存在的旧任务（同 clientId 重连场景）
-		willDelayScheduler.cancel(uniqueId);
-		willDelayScheduler.schedule(uniqueId, delayMillis, () -> {
-			try {
-				Message willMessage = messageStore.getWillMessage(uniqueId);
-				if (willMessage == null) {
-					logger.debug("Will Delay Interval fired for clientId:{} but will message already cleared (likely reconnect)", uniqueId);
-					return;
-				}
-				boolean result = messagePipeline.handle(willMessage);
-				logger.debug("Mqtt server clientId:{} send delayed willMessage result:{}.", uniqueId, result);
-				messageStore.clearWillMessage(uniqueId);
-			} catch (Throwable e) {
-				logger.error("Mqtt server clientId:{} send delayed willMessage error.", uniqueId, e);
-			}
-		});
-		logger.debug("Will Delay Interval scheduled clientId:{} delayMillis:{}", uniqueId, delayMillis);
+		willDelayScheduler.prepare(uniqueId, delayMillis);
+		logger.debug("Will Delay Interval registered clientId:{} delayMillis:{}", uniqueId, delayMillis);
 	}
 
 	private void connAckByReturnCode(String clientId, String uniqueId, ChannelContext context, MqttConnectReasonCode returnCode,
@@ -476,10 +455,10 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 	/**
 	 * 会话绑定：解析持久会话策略并记录归属连接。
 	 * <p>
-	 * spec 3.1.2.11.4 Session Expiry Interval 决定会话在断开后保留多久：
+	 * spec 3.1.2.11.2 / 3.1.2.11.4 Session Expiry Interval 决定会话在断开后保留多久：
 	 * <ul>
 	 *     <li>MQTT 5.0：Clean Start 只决定本次是否丢弃旧会话，是否保留由 Session Expiry Interval 决定
-	 *         （0 = 连接结束即结束、0xFFFFFFFF = 不限期、未携带取服务端默认值）；</li>
+	 *         （0 或缺省 = 连接结束即结束、0xFFFFFFFF = 不限期、&gt; 0 = 断开后保留该时长）；</li>
 	 *     <li>MQTT 3.1.1：只有 Clean Session = false 才是持久会话，保留时长取
 	 *         {@code v311IdleSessionTimeoutSeconds}（0 表示不自动过期）。</li>
 	 * </ul>
@@ -496,20 +475,28 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 			MqttVersion mqttVersion = MqttVersion.fromProtocolNameAndLevel(header.name(), (byte) header.version());
 			boolean mqtt5 = MqttVersion.MQTT_5 == mqttVersion;
 			long expirySeconds;
+			boolean persistent;
 			if (mqtt5) {
+				// spec 3.1.2.11.2：Session Expiry Interval 缺省为 0（连接关闭后会话即结束），
+				// 0xFFFFFFFF 表示永不过期，> 0 表示断开后保留该时长。
 				Integer declared = new MqttConnectProperties(header.properties()).getSessionExpiryInterval();
 				expirySeconds = declared == null
 					? serverCreator.getSessionExpiryIntervalSeconds()
 					: Integer.toUnsignedLong(declared);
+				// Clean Start 只决定本次是否丢弃旧状态，是否保留由 Session Expiry Interval 决定
+				persistent = serverCreator.isEnablePersistentSession() && expirySeconds > 0L;
 			} else {
+				// MQTT 3.1.1：Clean Session = false 即持久会话；
+				// v311IdleSessionTimeoutSeconds = 0 表示不自动过期（永久保留）。
 				expirySeconds = serverCreator.getV311IdleSessionTimeoutSeconds();
+				persistent = serverCreator.isEnablePersistentSession() && !cleanStart;
 			}
-			// 0xFFFFFFFF 表示不限期，归一化为 0（不调度过期）
+			// 归一化：0 与 0xFFFFFFFF 都表示"不自动过期"，
+			// 由 persistent 区分"永久保留"与"断开即删除"。
 			int normalisedExpiry = (expirySeconds <= 0L || expirySeconds >= MqttSessionState.NEVER_EXPIRE_SECONDS)
 				? 0
 				: (int) expirySeconds;
 			// Clean Start 只决定"本次是否丢弃旧会话"，保留与否由过期时长决定
-			boolean persistent = serverCreator.isEnablePersistentSession() && !cleanStart && expirySeconds != 0L;
 			sessionManager.bindSession(uniqueId, connectionId, cleanStart, persistent, normalisedExpiry);
 			if (logger.isDebugEnabled()) {
 				logger.debug("Connect session bound - clientId:{} mqtt5:{} cleanStart:{} persistent:{} expirySeconds:{}",
@@ -521,89 +508,25 @@ public class MqttConnectHandler extends AbstractMqttMessageHandler {
 	}
 
 	/**
-	 * 会话恢复：重发在途消息并回放离线队列，保持消息顺序。
+	 * 会话恢复：续发在途消息并回放离线队列，保持消息顺序。
+	 * <p>
+	 * 恢复与实时投递共用本连接的下行窗口（Receive Maximum，spec 3.1.2.11.3）：
 	 * <ol>
-	 *     <li>在途消息：QoS2 已收 PUBREC 的重发 PUBREL（spec 4.3.3），其余重发 PUBLISH 并置 DUP=1；</li>
-	 *     <li>离线队列：按入队顺序逐条投递，QoS1/2 分配服务端 packetId 并登记在途；
-	 *         发送失败则放回队首并中断，保证顺序不被破坏。</li>
+	 *     <li>旧连接的在途记录先解除额度占用——它们属于旧连接，不占用本连接额度；</li>
+	 *     <li>按原编号、原 QoS 阶段依次续发：已收 PUBREC 的续发 PUBREL，其余续发带 DUP 的 PUBLISH；</li>
+	 *     <li>额度不足的记录保留待发状态，等 PUBACK/PUBCOMP 释放额度后由
+	 *         {@code MqttServer#drainPublishBacklog} 继续推进；</li>
+	 *     <li>离线队列同样按窗口回放，额度不足时保留在队首等待续发。</li>
 	 * </ol>
 	 */
 	private void resumeSession(ChannelContext context, String uniqueId) {
-		// 1. 在途消息重发
-		for (MqttPendingPublish pendingPublish : sessionManager.getPendingPublishes(uniqueId)) {
-			MqttPublishMessage origin = pendingPublish.getMessage();
-			if (origin == null) {
-				continue;
-			}
-			int packetId = origin.variableHeader().packetId();
-			if (sessionManager.isPubRecReceived(uniqueId, packetId)) {
-				MqttMessage pubRelMessage = new MqttMessage(
-					new MqttFixedHeader(MqttMessageType.PUBREL, false, MqttQoS.QOS1, false, 0),
-					MqttMessageIdVariableHeader.from(packetId)
-				);
-				pendingPublish.setPubRelMessage(pubRelMessage);
-				// 先启动重传定时器再发送：避免 ack 抢跑后定时器作用在已被移除的条目上（产生无谓重传）
-				pendingPublish.startPubRelRetransmissionTimer(taskService, context);
-				Tio.send(context, pubRelMessage);
-				logger.debug("Session resume - PubRel resend clientId:{} packetId:{}", uniqueId, packetId);
-				continue;
-			}
-			MqttPublishMessage dupMessage = MqttPublishMessage.builder()
-				.topicName(origin.variableHeader().topicName())
-				.payload(origin.payload())
-				.qos(origin.fixedHeader().qosLevel())
-				.isDup(true)
-				.retained(false)
-				.messageId(packetId)
-				.properties(origin.variableHeader().properties())
-				.build();
-			// 先启动重传定时器再发送（同上：避免 ack 抢跑导致孤儿定时器反复重传）
-			pendingPublish.startPublishRetransmissionTimer(taskService, context);
-			boolean result = Tio.send(context, dupMessage);
-			logger.debug("Session resume - Publish dup resend clientId:{} packetId:{} result:{}", uniqueId, packetId, result);
+		// 旧连接的在途记录不占用本连接额度（spec 3.1.2.11.3）
+		sessionManager.resetPendingPublishQuota(uniqueId);
+		if (mqttServer == null) {
+			logger.warn("Mqtt server uniqueId:{} session resume skipped, mqtt server is null.", uniqueId);
+			return;
 		}
-		// 2. 离线队列回放
-		int replayCount = 0;
-		while (true) {
-			Message offlineMessage = sessionManager.pollOfflineMessage(uniqueId);
-			if (offlineMessage == null) {
-				break;
-			}
-			MqttQoS mqttQoS = MqttQoS.valueOf(offlineMessage.getQos());
-			boolean isHighQos = MqttQoS.QOS1 == mqttQoS || MqttQoS.QOS2 == mqttQoS;
-			int packetId = isHighQos ? sessionManager.getPacketId(uniqueId) : -1;
-			MqttPublishMessage publishMessage = MqttPublishMessage.builder()
-				.topicName(offlineMessage.getTopic())
-				.payload(offlineMessage.getPayload())
-				.qos(mqttQoS)
-				.retained(false)
-				.messageId(packetId)
-				.properties(offlineMessage.getProperties())
-				.build();
-			// 先登记在途并启动重传，再发送：避免 ack 抢跑导致登记残留 / 定时器成孤儿
-			MqttPendingPublish pendingPublish = null;
-			if (isHighQos) {
-				pendingPublish = new MqttPendingPublish(publishMessage, mqttQoS);
-				pendingPublish.setRetryPolicy(
-					serverCreator.getPublishRetryCount(), serverCreator.getPublishRetryIntervalSecs());
-				sessionManager.addPendingPublish(uniqueId, packetId, pendingPublish);
-				pendingPublish.startPublishRetransmissionTimer(taskService, context);
-			}
-			boolean sent = Tio.send(context, publishMessage);
-			if (!sent) {
-				if (pendingPublish != null) {
-					pendingPublish.onPubAckReceived();
-					sessionManager.removePendingPublish(uniqueId, packetId);
-				}
-				sessionManager.pushOfflineMessageFirst(uniqueId, offlineMessage);
-				logger.warn("Session resume - offline message send failed, keep in queue clientId:{} topic:{}",
-					uniqueId, offlineMessage.getTopic());
-				break;
-			}
-			replayCount++;
-		}
-		if (replayCount > 0) {
-			logger.info("Session resume - offline messages replayed clientId:{} count:{}", uniqueId, replayCount);
-		}
+		// 续发在途消息、回放离线队列，与实时投递共用本连接的下行窗口
+		mqttServer.drainPublishBacklog(context, uniqueId);
 	}
 }

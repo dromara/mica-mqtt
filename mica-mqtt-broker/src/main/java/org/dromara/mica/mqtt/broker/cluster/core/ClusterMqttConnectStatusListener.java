@@ -105,8 +105,13 @@ public class ClusterMqttConnectStatusListener implements IMqttConnectStatusListe
 		if (sessionManager != null) {
 			sessionManager.markLocalClient(clientId);
 			if (previousOwner == null || previousOwner.isEmpty()) {
-				int replayed = sessionManager.replayInflight(context, clientId, taskService);
-				clusterManager.getMetrics().inflightReplayedAdd(replayed);
+				if (sessionManager.isCleanStart(clientId)) {
+					// 新建会话（Clean Start = 1）：旧会话的在途消息整体作废，不能回放
+					sessionManager.discardInflight(clientId);
+				} else {
+					int replayed = sessionManager.replayInflight(context, clientId, taskService);
+					clusterManager.getMetrics().inflightReplayedAdd(replayed);
+				}
 			}
 		}
 
