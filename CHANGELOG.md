@@ -3,90 +3,33 @@
 ## 发行版本
 
 ### v2.7.0 - 未发布
-- ✨ feat(broker): 新增 mica-mqtt-broker 规则引擎。规则按 `topicFilter`（支持 `+` / `#` 通配）命中消息后，在 action 线程池上顺序执行一组动作（日志、转发到另一台 MQTT、HTTP 回调、重新发布、持久化、告警、webhook），规则支持运行时增删改查与按 topic 匹配调试，动作、匹配器、payload 编解码器、规则来源、规则存储五类扩展点均以 JDK SPI 方式接入。
-- ✨ feat(broker): 规则动作在独立线程池 `rule-action-pool` 中执行，t-io 的 IO 线程只负责提交任务，慢后端不再阻塞消息分发；线程池的核心数、最大线程数与队列容量可通过 `MqttClusterConfig` 的 `actionPoolCoreSize` / `actionPoolMaxSize` / `actionPoolQueueSize` 调整。
-- ✨ feat(broker): 规则支持 `timeoutMs` 超时控制（默认 5 秒，小于等于 0 表示不限时），超时后中断当前动作并跳过该规则剩余动作，同时记一次失败指标，不影响其它规则的执行。
-- ✨ feat(broker): 规则支持用 `codecType` 指定 payload 解码器（`raw` / `string` / `json`），解码结果缓存到规则上下文供匹配器与动作共享，每条消息每条规则只解码一次；内置匹配器补齐 `header` / `jsonPath` / `compound` 三种声明式写法，并可直接用 `Rule#when(expr)` 书写 AviatorScript 条件表达式。
-- ✨ feat(broker): 条件表达式升级到 AviatorScript 5.9.0，沙箱模式下注册 `header()` / `contains()` / `now()` / `env()` 函数，求值环境补充 `ts` 变量；表达式编译结果走 LRU 缓存，编译失败在规则挂载期即暴露。
-- ✨ feat(broker): 新增 JSON / YAML 规则文件加载器，支持按文件修改时间热加载；规则存储新增变更监听接口，外部（配置中心等）改动存储后本地自动同步挂载与摘除，无需重启 broker。
-- ✨ feat(broker): `MqttAction` 按连接键复用 MQTT 客户端连接（默认由 `host:port + clientId + username` 组成，可用 `connectionName` 显式覆盖，避免同 host 不同账号串号），连接在 broker 关闭时统一释放；`store` 模板新增 `file` 存储后端与 `maxAge` 过期策略，`publish` 模板新增 `retainOriginal` 沿用原消息的 qos 与 retain 标记。
-- ✨ feat(broker): SPI 加载结果静态缓存，broker 多次构建不再重复扫描服务文件；新增告警通知器 SPI，告警中心自动注册用户提供的钉钉 / Slack / PagerDuty 等通道，用户实现一个工厂类即可对接。
+- ✨ feat(broker): 新增 mica-mqtt-broker 规则引擎。规则按 `topicFilter`（支持 `+` / `#` 通配）命中消息后，在独立线程池 `rule-action-pool` 上顺序执行一组动作（日志、转发到另一台 MQTT、HTTP 回调、重新发布、持久化、告警、webhook），t-io 的 IO 线程只负责提交任务，慢后端不再阻塞消息分发；线程池规模与队列容量可通过 `MqttClusterConfig` 的 `actionPoolCoreSize` / `actionPoolMaxSize` / `actionPoolQueueSize` 调整，池饱和时显式拒绝并上报规则 ID，不在提交线程执行。规则支持 `timeoutMs` 超时控制（默认 5 秒，小于等于 0 表示不限时）与 `codecType` 指定 payload 解码器（`raw` / `string` / `json`，解码结果缓存供匹配器与动作共享，每条消息每条规则只解码一次）；内置 `header` / `jsonPath` / `compound` 声明式匹配器，并支持用 `Rule#when(expr)` 书写 AviatorScript 5.9.0 条件表达式（沙箱注册 `header()` / `contains()` / `now()` / `env()` 函数，编译结果走 LRU 缓存，编译失败在规则挂载期即暴露）。规则支持运行时增删改查与按 topic 匹配调试：更新失败时保留上一版可运行规则，删除或更新后共享连接按引用计数释放。动作、匹配器、payload 编解码器、规则来源、规则存储五类扩展点均以 JDK SPI 方式接入，SPI 加载结果静态缓存，broker 多次构建不再重复扫描；新增告警通知器 SPI，实现一个工厂类即可对接钉钉 / Slack / PagerDuty 等通道。新增 JSON / YAML 规则文件加载器（按文件修改时间热加载，引擎启动后追加的加载器立即安装一次，引擎关闭时同步停止热加载轮询）；规则存储新增变更监听接口，外部（配置中心等）改动存储后本地自动同步挂载与摘除，无需重启 broker。`MqttAction` 按连接键复用 MQTT 客户端连接（默认由 `host:port + clientId + username` 组成，可用 `connectionName` 显式覆盖），连接在 broker 关闭时统一释放；`store` 模板新增 `file` 存储后端与 `maxAge` 过期策略（存储类型未注册时告警回退内存），`publish` 模板新增 `retainOriginal` 沿用原消息的 qos 与 retain 标记；`webhook` 动作对 4xx 响应不再重试，可重试失败之间加入退避。模板求值先算表达式再替换 `{topic}` 等占位符，消息内容不会被二次扫描求值；表达式环境中的 `rule` 只提供 id / name / topicFilter，规则中配置的 MQTT 账号与 webhook 凭据不再暴露；存储层补上参数与数据校验，清理周期非法在装配阶段即报错。
 - ✨ feat(client、server): QoS1/2 消息的重传次数与重传间隔可配置（`publishRetryCount` / `publishRetryIntervalSecs`，默认 5 次 / 10 秒），此前固定写死为 5 次 / 10 秒，弱网下的重传窗口只有约 50 秒；Spring Boot 与 Solon 的服务端、客户端插件均已透传对应配置项。重传次数耗尽不代表消息被丢弃，消息仍保留在会话里，重连时补发。
 - ✨ feat(starter): Solon 服务端插件补齐持久会话与重传相关配置项（`enablePersistentSession` / `maxOfflineQueueSize` / `offlineMessageTtlSeconds` / `mqueueStoreQos0` / `sessionExpiryIntervalSeconds` / `v311IdleSessionTimeoutSeconds` / `maxInflightPerSession` / `publishRetryCount` / `publishRetryIntervalSecs`），此前只有 Spring Boot 插件支持这些配置。
-- ✨ feat(server): 新增 `maxPublishBacklogSize` 配置项（默认 1000），控制单客户端在线待发送队列的条数上限；超过上限的投递会被明确拒绝并打日志，设为 0 或负数表示不限制。
-- 🐛 fix(broker): 集群模式下 `MqttClusterBrokerCreator#build()` 改为抛出 `IllegalStateException`。此前 `build()` 只装配集群装饰器、不建立集群连接，调用方若接着调 `MqttServer#start()`，节点会静默退化成单机——集群端口不监听、无节点发现、跨节点消息全部不投递且不报任何错。集群模式请统一改用 `start()`。
-- 🐛 fix(broker): 关闭 MQTT 服务端时同步停止集群管理器。此前关闭钩子没有停集群，集群端口不释放（同端口重启绑不上），心跳继续广播使对端无法判死本节点，集群里残留僵尸节点且其 client→node 映射仍被路由命中；现在停止时先广播 `NODE_LEAVE`，再释放集群端口。
-- 🐛 fix(broker): `MqttClusterBrokerCreator#build()` 与 `start()` 改为幂等，重复调用返回同一实例。此前重复 `build()` 会重复注册流水线处理器，导致上行报文被处理两遍、本地订阅者收两遍、规则引擎每条消息触发两遍。
-- 🐛 fix(broker): 修复规则配置解析器 javadoc 中的非法闭合标签，`mvn package -P release` 此前因该错误无法生成发布产物。
-- 🐛 fix(broker): 集群模式下持久会话的离线消息不再丢失。此前集群会话管理器没有接管离线消息方法，入队恒失败、队列长度恒为 0，QoS1/2 的离线消息被静默丢弃且不报错；现在持久会话的离线投递与单机模式行为一致。
-- 🐛 fix(broker): 规则模板不再被消息内容注入表达式。此前模板先替换 `{topic}` 等占位符、再求值 `${...}`，发布者只要把表达式写进 topic 就能让 broker 代为求值；现在先求值表达式再替换占位符，替换进来的消息内容不会再被当作表达式扫描。
-- 🐛 fix(broker): 表达式环境里的规则对象不再暴露动作属性，`rule` 只提供 id / name / topicFilter，规则动作里配置的 MQTT 账号与 webhook 凭据无法再被表达式读到。
-- 🐛 fix(broker): 集群归属登记改为单表维护。此前「远程表 + 本地集合」两张表要成对更新，中间可能同时命中（本地客户端被误判成远程，消息被转发到别的节点）或同时落空（短暂路由盲区）。
-- 🐛 fix(broker): 状态同步不再覆盖本节点的本地归属。滞后的同步此前会把本节点正连着的客户端改判成远程，并删掉它的本地持久会话记录。
-- 🐛 fix(broker): 跨节点转发的消息与本节点发布遵循同一套语义。此前集群转发绕过了 No Local 判定与 MQTT 5.0 属性重写（有效期不递减、Topic Alias 不剥离），离线订阅者的消息也被直接丢弃；现在跨节点转发同样遵循 No Local、重写属性并把离线消息放入持久会话的离线队列。
-- 🐛 fix(broker): 节点离场后的遗嘱发布改为「取遗嘱 → 发布 → 清除」在同一任务内完成。发布失败不再把遗嘱留在库里被后续离场事件重复发布。
-- 🐛 fix(broker): 规则删除或更新后，`mqtt` 动作持有的共享连接按引用计数释放，最后一个引用者离开时才断开，不再一直占着连接。
-- 🐛 fix(broker): 关闭规则引擎时同步停止文件规则加载器的热加载轮询；规则事件监听器抛异常时日志带上规则 id。
-- 🐛 fix(broker): `store` 模板指定的存储类型未注册时，回退到内存实现会打印告警，不再静默地把数据写进内存。
-- 🐛 fix(broker): `webhook` 动作对 4xx 响应不再重试（请求本身不合法，重试只会持续打爆对端），可重试的失败之间加入退避。
-- 🐛 fix(broker): 存储层补上参数与数据校验：清理周期非法时在装配阶段就报错，不再拖到启动时才炸；retained 消息长度先校验再分配，损坏数据不再触发超大数组分配。
-- 🐛 fix(broker): H2 在途消息按 clientId 精确匹配。此前按存储键前缀扫描，clientId 形如 `dev:1` 时它的 QoS 1/2 在途消息会被算到 `dev` 名下，跨客户端串号；现在按整段 clientId 比对。
-- 🐛 fix(broker): 集群会话管理器接管持久标志。此前 `bindSession` 未被覆写，接口默认实现会丢掉持久标志，协议判定的持久会话在集群节点上退化为非持久会话；现在显式转调并同步持久化。
-- 🐛 fix(server): 修复规则树漏配 `+` 后接 `#` 的 topicFilter（如 `a/+/#`、`+/#`）——此前以 `+` 结尾的层级不再收集其 `#` 子节点，`#` 匹配零个层级时规则静默不触发；现在规则树的判定与订阅树、`TopicUtil.match` 一致。
-- 🐛 fix(server): 修复 MQTT 5.0 Subscription Identifier 回带——此前 `searchSubscribe` 只返回享元订阅数据、丢失命中的 topicFilter，导致 PUBLISH 的 `SUBSCRIPTION_IDENTIFIER` 属性始终不回带；现在精确、通配与共享订阅均回填订阅时写入的 id，`clear()` 也同步清理该映射。
-- 🐛 fix(server): 修复多条订阅命中同一客户端时的 `retainHandling` 合并——此前只取先合并那条的值，结果随订阅顺序变化；现在恒取各条中更严格的档位，与单条 filter 重复订阅的语义一致。
-- 🐛 fix(server): 被拒绝的 QoS 2 发布不再绕过发布鉴权。此前服务端在 PUBREC 拒绝时仍登记在途记录，客户端补发 PUBREL 后消息会被投递给订阅者；现在被拒绝的消息不进在途记录，客户端补发 PUBREL 只会收到 `PUBCOMP PACKET_IDENTIFIER_NOT_FOUND`，消息不会投递。
-- 🐛 fix(server): 会话过期与遗嘱延迟真正生效。此前两个调度器只登记任务句柄、不提交给时间轮，会话永不过期、带 Will Delay 的遗嘱永不发送；现在任务提交到运行中的时间轮。
-- 🐛 fix(server): Will Delay Interval 从连接断开时开始计时。此前在 CONNECT 时就登记延迟任务，连接存活超过延迟时长后遗嘱会在客户端仍在线时被提前发布；现在断开时才启动延迟任务，取「延迟到期」与「会话结束」中较早者，客户端在延迟窗口内重连会撤销待发任务。
-- 🐛 fix(server): 会话保留期限按协议统一计算。MQTT 3.1.1 的 `Clean Session = false` 现在是持久会话（默认空闲上限 0 表示永久保留），断开后不再被当作立即删除；MQTT 5.0 未声明 `Session Expiry Interval` 时按 0 处理（连接关闭后会话即结束，服务端兜底默认值由 7200 秒改为 0，需要时仍可显式配置），显式声明的时长与 `DISCONNECT` 中的更新值照常生效。
-- 🐛 fix(server): 同 clientId 互踢时保留旧会话与订阅。此前新连接踢掉旧连接时会连带清掉会话状态，客户端重连后 CONNACK 报 `Session Present = 1` 却收不到任何消息；现在只关闭旧连接，会话与订阅留给新连接继续使用，声明 `Clean Start = true` 时才整体丢弃。
-- 🐛 fix(server): 同一来源的发布按顺序投递。此前相邻消息被独立提交给并行执行器，订阅者收到的顺序随线程调度变化；现在按发布来源散列到固定数量的串行槽位，同一来源保序、不同来源互不阻塞。
-- 🐛 fix(server): 会话恢复遵守新连接的下行窗口。此前离线队列回放直接取消息、登记并发送，绕过 Receive Maximum 占位，客户端声明上限 1 时会在第一条确认前连收数条；现在旧会话在途记录先解除额度占用，回放与实时投递共用本连接额度，额度不足的记录保留待发状态、等确认释放后按原编号与原阶段续发。
-- 🐛 fix(server): 在线积压队列有上限。此前客户端长时间不确认时待发送队列无限增长，慢接收端能把服务端内存撑爆；现在积压条数超过上限后新的投递被明确拒绝并打日志，不再静默堆积。
-- 🐛 fix(server): MQTT 5 同一连接不再按定时器重复发 PUBLISH。此前下行重发策略不区分协议版本，MQTT 5 客户端在一条连接上约 10 秒后会收到重复的 PUBLISH；现在 MQTT 5 只保留在途状态、不在当前连接上重发，跨连接恢复交由会话续发处理。
-- 🐛 fix(server): 重复订阅同一过滤器时整体覆盖选项。此前新选项与旧值合并，QoS 从 1 改为 0 后实际转发仍是 1；现在同一客户端、同一完整过滤器的订阅直接覆盖为最新选项，不同过滤器同时命中时的聚合规则不变。
-- 🐛 fix(server): 下行发布携带本次命中的订阅标识。此前实时转发、保留补发与离线回放构造属性时都没带上标识，客户端收到的 PUBLISH 属性长度为 0；现在三条路径都按本次命中的订阅回带 `SUBSCRIPTION_IDENTIFIER`，未带标识的订阅者不会收到别人的标识。
-- 🐛 fix(server): 保留消息按当前订阅与连接重建。此前补发时沿用发布端的 QoS、连接级 Topic Alias 与初始有效期，新订阅的获准值与已过时间都不参与构包；现在按订阅 QoS 裁剪、保留 RETAIN 标志、剥离发布端的别名并按已过时间扣减有效期，过期不再补发。
-- 🐛 fix(server): 保留主题前缀解析后携带真实 TTL。此前发布入口解析 `$retain/{ttl}/{topic}` 后只把真实主题传下去，存储环节重复解析得到 0 秒，短保留消息被当成常驻消息；现在有效时长随发布上下文下发，存储环节直接使用。
-- ⚡ perf(server): 匹配时直接取得订阅标识。此前每命中一个订阅者都要反查该客户端的全量订阅表，带标识的订阅一多就会退化成全表扫描；现在匹配时一并带出标识，命中集合的遍历次数不再随无关订阅增长。
+- ✨ feat(server): 新增 `maxPublishBacklogSize` 配置项（默认 1000），控制单客户端在线待发送队列的条数上限；超过上限的投递会被明确拒绝并打日志，不再静默堆积撑爆内存，设为 0 或负数表示不限制。
+- 🐛 fix(broker): 集群模式入口与生命周期约束 —— `MqttClusterBrokerCreator#build()` 只装配集群装饰器、不建立集群连接，集群模式请统一改用 `start()`；`build()` 与 `start()` 均幂等，重复调用不会重复注册流水线处理器（此前上行报文被处理两遍、本地订阅者收两遍、规则引擎每条消息触发两遍）。关闭 MQTT 服务端时同步停止集群管理器：先广播 `NODE_LEAVE` 再释放集群端口，修复集群端口不释放（同端口重启绑不上）、心跳继续广播使对端无法判死本节点、僵尸节点及其 client→node 映射仍被路由命中的问题。
+- 🐛 fix(broker): 集群会话与路由一致性修复 —— 集群归属登记改为单表维护，消除「远程表 + 本地集合」成对更新导致的误判（本地客户端被误判成远程、消息被转发到别的节点）与路由盲区；状态同步（含迟到的全量快照）不再覆盖本节点的本地归属，本节点正连着的客户端不会被改判成远程、其本地持久会话记录不被误删；集群会话装饰器显式转发积压增取、计数、清理、在途枚举与 QoS2 阶段读写等有状态操作，不再走接口默认空操作；集群会话管理器接管持久标志，协议判定的持久会话在集群节点上不再退化为非持久会话；H2 在途消息按 clientId 精确匹配，`dev:1` 的在途消息不再被算到 `dev` 名下；新节点接管会话时以 `Clean Start` 为新建/恢复判据，新建会话直接丢弃旧节点的在途消息与订阅副本，不再续传已丢弃的会话。
+- 🐛 fix(broker): 跨节点投递语义修复 —— 跨节点转发的消息不再绕过 No Local 判定与 MQTT 5.0 属性重写（有效期不递减、Topic Alias 不剥离），离线订阅者的消息不再被直接丢弃，而是放入持久会话的离线队列；服务端 `publishAll` 带来源标记进入发布管线，普通订阅与共享订阅都走集群选路，客户端在其它节点订阅或加入共享组时服务端发布不再无人收到，本地订阅仍按原语义投递，retain 与消息监听器不重复触发；节点离场后重新发现会补拉订阅路由，不再因历史收到过一次全量状态而跳过同步导致跨节点漏投。
+- 🐛 fix(broker): 集群持久会话与默认存储接管修复 —— 此前集群会话管理器没有接管离线消息方法，入队恒失败、队列长度恒为 0，QoS1/2 离线消息被静默丢弃；现在持久会话的离线投递与单机模式行为一致。默认内存消息存储此前到服务端构建时才创建，默认组的保留消息与遗嘱只留在本节点；现在统一在创建器入口取得并包装同一份存储，默认存储也接入集群复制，单机行为不变。
+- 🐛 fix(broker): 遗嘱与顶替语义修复 —— 节点离场后的遗嘱发布改为「取遗嘱 → 发布 → 清除」在同一任务内完成，发布失败不再把遗嘱留在库里被后续离场事件重复发布；设备迁移时被顶替的旧连接不再发布遗嘱，避免新连接在线时误报设备下线。
+- 🐛 fix(server): 订阅匹配与 MQTT 5.0 属性回带修复 —— 修复规则树漏配 `+` 后接 `#` 的 topicFilter（如 `a/+/#`、`+/#`）：此前以 `+` 结尾的层级不再收集其 `#` 子节点，`#` 匹配零个层级时规则静默不触发，现在规则树的判定与订阅树、`TopicUtil.match` 一致。修复 `SUBSCRIPTION_IDENTIFIER` 回带：此前 `searchSubscribe` 只返回享元订阅数据、丢失命中的 topicFilter，导致 PUBLISH 的该属性始终不回带，现在精确、通配与共享订阅均回填订阅时写入的 id，`clear()` 也同步清理该映射，实时转发、保留补发与离线回放三条路径都按本次命中的订阅回带标识；多条订阅命中同一客户端时 `retainHandling` 恒取各条中更严格的档位，不再随订阅顺序变化；重复订阅同一过滤器时选项整体覆盖为最新值（此前新选项与旧值合并，QoS 从 1 改为 0 后实际转发仍是 1）。匹配时一并带出订阅标识，不再每命中一个订阅者都反查该客户端的全量订阅表，带标识的订阅一多不再退化成全表扫描。
+- 🐛 fix(server): 发布投递与保留消息语义修复 —— 同一来源的发布按顺序投递：此前相邻消息被独立提交给并行执行器，订阅者收到的顺序随线程调度变化，现在按发布来源散列到固定数量的串行槽位，同一来源保序、不同来源互不阻塞。被拒绝的 QoS 2 发布不再绕过发布鉴权：此前服务端在 PUBREC 拒绝时仍登记在途记录，客户端补发 PUBREL 后消息会被投递给订阅者，现在被拒绝的消息不进在途记录，补发 PUBREL 只会收到 `PUBCOMP PACKET_IDENTIFIER_NOT_FOUND`。MQTT 5 同一连接不再按定时器重复发 PUBLISH（此前约 10 秒后会收到重复的 PUBLISH，现在只保留在途状态，跨连接恢复交由会话续发处理）。保留消息按当前订阅与连接重建：按订阅 QoS 裁剪、保留 RETAIN 标志、剥离发布端的 Topic Alias 并按已过时间扣减有效期，过期不再补发；`$retain/{ttl}/{topic}` 前缀解析后携带真实 TTL，短保留消息不再被当成常驻消息。消息被丢弃时（非持久会话离线丢弃、离线队列与在途窗口溢出丢最旧）输出带 clientId / topic 的 WARN 日志，并说明如何开启持久会话，不再静默堆积无从排查。
+- 🐛 fix(server): 会话生命周期与遗嘱语义修复 —— 会话过期与遗嘱延迟任务真正提交到时间轮（此前只登记任务句柄，会话永不过期、带 Will Delay 的遗嘱永不发送）；Will Delay Interval 从连接断开时开始计时（此前在 CONNECT 时就登记延迟任务，连接存活超过延迟时长后遗嘱会在客户端仍在线时被提前发布，现在断开时才启动任务，取「延迟到期」与「会话结束」中较早者，客户端在延迟窗口内重连会撤销待发任务）。DISCONNECT 原因码 0x04（Disconnect with Will Message）进入遗嘱流程：此前只有 0x00 之外的断开都被标为正常退出而跳过遗嘱，现在仅 0x00 取消并清理遗嘱，其余原因码保持非正常断开标记。会话保留期限按协议统一计算：MQTT 3.1.1 的 `Clean Session = false` 现在是持久会话（默认空闲上限 0 表示永久保留，断开后不再被当作立即删除）；MQTT 5.0 未声明 `Session Expiry Interval` 时按 0 处理（连接关闭后会话即结束，服务端兜底默认值由 7200 秒改为 0，需要时仍可显式配置），显式声明的时长与 `DISCONNECT` 中的更新值照常生效。同 clientId 互踢时保留旧会话与订阅：此前踢掉旧连接会连带清掉会话状态，重连后 CONNACK 报 `Session Present = 1` 却收不到任何消息，现在只关闭旧连接，声明 `Clean Start = true` 时才整体丢弃。会话恢复遵守新连接的下行窗口：旧会话在途记录先解除额度占用，回放与实时投递共用本连接额度，额度不足的记录保留待发状态、等确认释放后按原编号与原阶段续发，客户端声明上限 1 时不再在第一条确认前连收数条。
+- 🐛 fix(server): 资源生命周期修复 —— Keep Alive 协商值恰好等于全局默认值（120 秒）时不再跳过单连接覆盖而走全局系数判断（可能提前断开），现在正的协商值（含服务端 Server Keep Alive 覆盖）一律按连接写入原始时长，全局配置语义不变。停止服务端时先取消会话过期与遗嘱延迟任务，自建的时间轮在最后一个使用者退出后关闭（外部传入的共享实例不关）；多协议启动中途失败时逆序停止已启动的监听器并释放资源，避免端口仍可连上的半启动状态。`TioServerConfig` 改用 Creator 持有的 tioExecutor / groupExecutor 构造（此前默认构造自建池，Creator 的池闲置且无人关闭，停止后残留线程）。
 - 🐛 fix(codec): SUBACK 的拒绝结果按目标协议编码。此前 MQTT 5 的细分失败码被原样写进 3.1.1 的 SUBACK（3.1.1 只允许 0x00/0x01/0x02/0x80）；现在 3.x 的失败统一映射为 0x80，MQTT 5 保留具体原因码，同时修正了原因码收敛比较的符号位问题。
 - 🐛 fix(common): 主题分层保留首尾空层级。此前主题 `/` 只切出一层，前缀树查询与 `TopicUtil.match` 给出相反的匹配结果；现在首尾与连续分隔符产生的空层级都作为独立一层保留，两处匹配结论一致。
-- 🐛 fix(broker): 集群接管会话时不再把新建会话当成恢复会话。此前新节点接管后会把旧节点的在途消息与订阅副本搬过来，已丢弃的会话被续传；现在以 `Clean Start` 作为新建/恢复判据，新建会话直接丢弃旧副本。
-- 🐛 fix(broker): 合并迟到的状态快照时保护本节点归属。此前 `syncFullState` 的形参遮蔽了字段，保护条件读到对方的快照，本节点正连着的客户端会被改判成远程；现在入参改名并按本节点的归属表判断。
 - 🐛 fix(client): 修复握手超时用例的偶发失败。用例里的服务端在回完 CONNACK 后立即断开连接，与 `isConnected()` 的断言形成竞态，表现为 CI 上时红时绿；现在服务端回完 CONNACK 继续持有连接，断言不再依赖竞态。
-- 🐛 fix(client): 客户端断线重连后补发未确认的 QoS1/2 消息。此前已发出但未收到 PUBACK / PUBCOMP 的消息只留在客户端 session 里，重连时既不补发也不清理，等于静默丢失；现在重连后自动补发，已收到 PUBREC 的补发 PUBREL，其余补发置 DUP=1 的 PUBLISH 且 packetId 保持不变。
-- 🐛 fix(server): 消息被丢弃时输出 WARN 日志。此前订阅端离线且会话非持久时，离线消息被丢弃只留一条 debug 日志，离线队列与在途窗口溢出丢最旧时更是没有任何提示，问题排查无从下手；现在这三处都会打出带 clientId / topic 的 WARN 日志，并说明如何开启持久会话。
-- 🐛 fix(client): 按 PUBREC 原因码决定是否进入 PUBREL。此前客户端无条件进入 PUBREL 并直接复用 PUBREC 的可变头，失败原因码与仅适用于 PUBREC 的成功码被一起复制进 PUBREL；现在按无符号原因码判断，失败时停止计时、清在途并归还额度，成功时只沿用包号构造合法的 PUBREL，收到 PUBCOMP 后才完成。
-- 🐛 fix(client): 服从 CONNACK 声明的上行接收上限（Receive Maximum）。此前客户端不建立服务端接收额度，第一条高 QoS 消息未确认时就能发出第二条；现在每次连接按 CONNACK 初始化额度，直接发布、待发冲刷与会话恢复续传统一占位，满额排队或拒绝，PUBACK/PUBCOMP/失败 PUBREC 各只释放一次。
-- 🐛 fix(client): 恢复会话时续传未完成的发布。此前 CONNACK 后只补订阅并冲刷未发队列，遗漏已发出未确认的在途表，持久会话重连后旧包不再出现；现在 Session Present=1 时按原包号与 QoS 阶段续发带 DUP 的 PUBLISH 或对应 PUBREL，新会话则结束旧交换。
-- 🐛 fix(client): 主动断开后无参 `reconnect()` 能重新拨号。此前无参重连只查找仍活跃的旧上下文，断开后拿到 null 即返回，业务明确要求重连却无新连接；现在复用最近一次的连接上下文发起重连，与自动重连共用同一目标，从未连接过时按保存的目标直接拨号。
-- 🐛 fix(client): 补订阅确认前允许取消订阅。此前重连补订阅把只读列表交给待确认状态，取消调用 `removeIf` 抛 `UnsupportedOperationException`；现在待确认记录持有可更新副本并标记取消，保留原请求顺序以对齐 SUBACK 原因码，已取消项不会被迟到 SUBACK 复活。
-- 🐛 fix(broker): 集群会话装饰器转发有状态操作。此前积压增取、计数、清理、在途枚举与 QoS2 阶段读写走接口默认空操作，调用方以为已接纳而实际队列为空；现在显式委托这些操作，接纳失败返回真实结果。
-- 🐛 fix(broker): 默认消息存储也接入集群复制。此前集群只包装已存在的消息存储，默认的内存实现到服务端构建时才创建，默认组的保留消息与遗嘱只留在本节点；现在统一在创建器入口取得并包装同一份存储，单机行为不变。
-- 🐛 fix(broker): 服务端 `publishAll` 进入发布管线，普通订阅与共享订阅都走集群选路。此前 `publishAll` 只查本地普通订阅，客户端在其它节点订阅或加入共享组时服务端发布无人收到；现在服务端发起的发布带来源标记进入管线，由集群选路转发，本地订阅仍按原语义投递，retain 与消息监听器不重复触发。
-- 🐛 fix(broker): 节点重新发现后补拉订阅路由。此前只要历史收到过一次全量状态，节点离场再重新发现就会跳过同步，该节点的订阅路由无法恢复、跨节点消息漏投；现在按节点与本次重新加入判断是否需要同步，合并并发拉取，收到成功结果后结束该轮且不清除其它节点状态。
-- 🐛 fix(broker): 设备迁移时被顶替的旧连接不再发布遗嘱，避免新连接在线时误报设备下线。
-- 🐛 fix(broker): 规则加载器在引擎启动后也能真正加载并监听。此前 `start()` 幂等开关挡住启动后追加的加载器，loadAll 与 setListener 次数都是 0；现在按加载器实例记录安装状态，启动后新增的加载器立即安装一次，重复 add 与重复 start 都不重复监听，加载失败可重试。创建器新增启动前配置入口 `addRuleLoader`。
-- 🐛 fix(broker): 规则动作池饱和时显式拒绝并在失败指标中上报规则 ID，不再用 CallerRunsPolicy 在提交线程（t-io IO 线程）执行慢动作导致超时看门狗来不及介入。
-- 🐛 fix(broker): 规则更新失败时保留上一版可运行规则。此前先保存新版本、引擎先摘旧监听再物化动作，安装失败被当成通知异常吞掉，更新仍返回成功但实际命中数由 1 变 0；现在写入前先按新配置物化 matcher 与 action，失败即抛错且不改存储、不派发事件，引擎侧物化失败也保留旧监听。
-- 🐛 fix(server): DISCONNECT 原因码 0x04（Disconnect with Will Message）现在进入遗嘱流程。此前只有 0x00 之外的断开都被标为正常退出，关闭监听因而跳过遗嘱，零延迟场景下订阅端收不到遗嘱；现在仅 0x00 取消并清理遗嘱，其余原因码保持非正常断开标记。
-- 🐛 fix(server): Keep Alive 与全局周期相等时仍按连接计算。此前协商值恰好等于全局默认值（120 秒）会跳过单连接覆盖而走全局系数判断，可能提前断开；现在正的协商值（含服务端 Server Keep Alive 覆盖）一律按连接写入原始时长，全局配置语义不变。
-- 🐛 fix(server): 停止服务端时释放自建资源。会话过期与遗嘱延迟任务先取消，自建的时间轮在最后一个使用者退出后关闭（外部传入的共享实例不关）；多协议启动中途失败时逆序停止已启动的监听器并释放资源，避免端口仍可连上的半启动状态。
-- 🐛 fix(server): t-io 配置改用 Creator 持有的线程池。此前 `TioServerConfig` 用默认构造自建池，Creator 的 tioExecutor/groupExecutor 闲置且无人关闭，停止后残留线程；现在把配置的池传给真正的使用方。
+- 🐛 fix(client): QoS1/2 可靠传输修复 —— 断线重连后补发未确认的消息：此前已发出但未收到 PUBACK / PUBCOMP 的消息只留在客户端 session 里，重连时既不补发也不清理，等于静默丢失，现在重连后自动补发，已收到 PUBREC 的补发 PUBREL，其余补发置 DUP=1 的 PUBLISH 且 packetId 保持不变。CONNACK `Session Present=1` 时按原包号与 QoS 阶段续传未完成的发布（此前只补订阅并冲刷未发队列，遗漏已发出未确认的在途表），新会话则结束旧交换。按 PUBREC 原因码决定是否进入 PUBREL：此前无条件进入 PUBREL 并直接复用 PUBREC 的可变头，失败原因码与仅适用于 PUBREC 的成功码被一起复制进 PUBREL，现在按无符号原因码判断，失败时停止计时、清在途并归还额度，成功时只沿用包号构造合法的 PUBREL，收到 PUBCOMP 后才完成。服从 CONNACK 声明的上行接收上限（Receive Maximum）：此前客户端不建立服务端接收额度，第一条高 QoS 消息未确认时就能发出第二条，现在每次连接按 CONNACK 初始化额度，直接发布、待发冲刷与会话恢复续传统一占位，满额排队或拒绝，PUBACK/PUBCOMP/失败 PUBREC 各只释放一次。
+- 🐛 fix(client): 重连与订阅生命周期修复 —— 主动断开后无参 `reconnect()` 能重新拨号：此前无参重连只查找仍活跃的旧上下文，断开后拿到 null 即返回，业务明确要求重连却无新连接，现在复用最近一次的连接上下文发起重连，与自动重连共用同一目标，从未连接过时按保存的目标直接拨号。补订阅确认前允许取消订阅：此前重连补订阅把只读列表交给待确认状态，取消调用 `removeIf` 抛 `UnsupportedOperationException`，现在待确认记录持有可更新副本并标记取消，保留原请求顺序以对齐 SUBACK 原因码，已取消项不会被迟到 SUBACK 复活。
 - 📝 docs: 升级指南补充认证处理器 `IMqttServerAuthHandler#authenticate` 返回类型由 `boolean` 改为 `MqttConnectReasonCode` 的二进制不兼容说明与重编译要求。
 - 🐛 fix(build): JDK 21 及以上显式开启注解处理。JDK 23 之后 javac 不再隐式执行 classpath 上的注解处理器，Lombok 与 mica-auto 静默失效，starter 模块编译时 getter、log、构造器全部报找不到符号；现在按 JDK 版本启用 `-proc:full`（JDK 8 不支持该参数，故不全局开启）。
 - ♻️ chore(broker): 补全 `module-info.java` —— 导出 `rule.ext.aviator` / `rule.ext.template` 两个包，声明 aviator 与 caffeine 依赖，snakeyaml 按可选依赖声明。
 - ♻️ chore(ci): CI 按 JDK 分支构建 —— Java 8 跳过需要 Java 17+ 的 example 模块，Java 21 编译全部模块（含 example），示例编译失败不再无人察觉；job 名正确显示 JDK 版本；新增集群集成测试步骤，`*IT` 类不再只靠本地手工执行。
 - ♻️ chore(deps): dependabot 与 renovate 不再排除 caffeine，该直接依赖恢复自动升级。
-- 🧪 test(broker): 新增 Broker 生命周期回归测试，覆盖集群模式入口约束、构建与启动幂等、关闭后集群端口释放；并修正规则引擎共享 sink 用例的断言方式，消除因跨规则执行顺序不确定导致的偶发失败。
-- 🧪 test(broker): 新增集群持久会话离线消息回归测试与规则模板注入安全测试，覆盖离线消息入队与回放、topic 内容不被求值、规则凭据不被表达式读取、替换值不被二次扫描。
-- 🧪 test(client): 新增客户端补发回归测试，用裸 socket 搭一个不回 PUBACK / PUBCOMP 的极简 broker，覆盖 QoS1 未确认消息重连后补发 PUBLISH（置 DUP=1、packetId 不变）与 QoS2 进入 PUBREL 阶段后重连补发 PUBREL 两条路径；同时补充重传策略与重传耗尽回调的单元测试。
-- 🧪 test(server、broker): 新增会话保留期限（MQTT 3.1.1 持久会话、MQTT 5.0 缺省与显式时长）、发布鉴权（被拒绝的 QoS 2 不得投递）、H2 在途消息按 clientId 精确匹配、以及过期任务真正到期的回归用例。
-- 🧪 test(client): 新增客户端协议回归测试，覆盖 PUBREC 成功/失败原因码、CONNACK 接收上限、会话恢复续传、主动断开后无参重连、补订阅确认前取消订阅；新增 SUBACK 按版本编码、主题层级、保留消息选项、MQTT5 不重发等回归用例，并更新相关既有测试的期望。
-- 🧪 test(broker): 新增规则加载器时机与动作池饱和回归测试，覆盖启动前后 addLoader 各安装一次、重复 add/start 不重复监听、饱和时第三项被拒绝且不在提交线程执行；并补充规则更新为未注册动作时失败回滚、旧规则与事件保持不变的用例。
-- 📝 docs(broker): 规则引擎设计稿补充「实现现状与偏差」章节，明确线程池执行模型、存储后端选择与 SPI 位置的调整；`mica-mqtt-broker/README.md` 补充规则引擎用法示例并修正为可直接编译的写法（端口配置、集群配置构造、集群模式入口），集群管理器方法清单按实际 API 重写，测试章节改为列出实际存在的测试类并标注三个 `*IT` 类需显式激活 Maven profile 才能执行。
-- 📝 docs(broker): 文档与实现现状对齐 —— `docs/todo/README.md` 收录规则引擎设计稿，补齐阅读顺序、问题索引与版本状态表；`docs/todo/mqtt-server-cluster-tasks.md` 的 21 个任务清单新增状态列，逐项标注完成 / 部分完成 / 未做。
-- 📝 docs: 服务端消息处理架构已改为消息管线，README、升级指南中失效的 `AbstractMqttMessageDispatcher`、`ClusterMessageDispatcher` 引用同步为双管线（`IMqttMessagePipeline` / `IMqttPublishPipeline`）与集群 `ClusterPublishHandler` 的实际用法，并补充 2.6.0 迁移章节。
+- 🧪 test(broker、server): 新增 Broker 生命周期（集群模式入口约束、构建与启动幂等、关闭后集群端口释放）、集群持久会话离线消息（入队与回放）、会话保留期限（MQTT 3.1.1 持久会话、MQTT 5.0 缺省与显式时长）、发布鉴权（被拒绝的 QoS 2 不得投递）、H2 在途消息按 clientId 精确匹配、过期任务真正到期等回归用例；并修正规则引擎共享 sink 用例的断言方式，消除因跨规则执行顺序不确定导致的偶发失败。
+- 🧪 test(client): 新增客户端补发与协议回归测试——用裸 socket 搭一个不回 PUBACK / PUBCOMP 的极简 broker，覆盖 QoS1 未确认消息重连后补发 PUBLISH（置 DUP=1、packetId 不变）与 QoS2 进入 PUBREL 阶段后重连补发 PUBREL 两条路径；覆盖 PUBREC 成功/失败原因码、CONNACK 接收上限、会话恢复续传、主动断开后无参重连、补订阅确认前取消订阅，以及 SUBACK 按版本编码、主题层级、保留消息选项、MQTT5 不重发等用例；同时补充重传策略与重传耗尽回调的单元测试，并更新相关既有测试的期望。
+- 🧪 test(broker): 新增规则加载器时机与动作池饱和回归测试，覆盖启动前后 addLoader 各安装一次、重复 add/start 不重复监听、饱和时第三项被拒绝且不在提交线程执行；并补充规则模板注入安全测试（topic 内容不被求值、规则凭据不被表达式读取、替换值不被二次扫描）与规则更新为未注册动作时失败回滚、旧规则与事件保持不变的用例。
+- 📝 docs: 规则引擎设计稿补充「实现现状与偏差」章节，明确线程池执行模型、存储后端选择与 SPI 位置的调整，`docs/todo/README.md` 收录设计稿并补齐阅读顺序、问题索引与版本状态表，`docs/todo/mqtt-server-cluster-tasks.md` 的 21 个任务清单逐项标注完成 / 部分完成 / 未做；`mica-mqtt-broker/README.md` 补充规则引擎用法示例并修正为可直接编译的写法，集群管理器方法清单按实际 API 重写，测试章节改为列出实际存在的测试类并标注三个 `*IT` 类需显式激活 Maven profile 才能执行；服务端消息处理架构已改为消息管线，README、升级指南中失效的 `AbstractMqttMessageDispatcher`、`ClusterMessageDispatcher` 引用同步为双管线（`IMqttMessagePipeline` / `IMqttPublishPipeline`）与集群 `ClusterPublishHandler` 的实际用法，并补充 2.6.0 迁移章节。
 
 ### v2.6.15 - 2026-11-11
 - ♻️ chore(build): 显式声明 `maven-surefire-plugin` 3.5.2，避免低版本 Maven（3.8 及更早默认绑定 2.12.4，不支持 JUnit 5）静默跳过单元测试。(github #225) 感谢 @wjpdream 贡献。
