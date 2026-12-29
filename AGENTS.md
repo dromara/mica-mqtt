@@ -214,7 +214,7 @@ Two modes for load balancing:
 
 - **Server → subscriber**: unacked QoS1/2 messages are retransmitted per `publishRetryCount` × `publishRetryIntervalSecs` (defaults 5 × 10s, configurable on `MqttServerCreator`). When the retry budget is exhausted the message is **not** dropped — it stays in the session and is replayed on reconnect (`MqttConnectHandler#resumeSession` resends in-flight messages with `DUP=1` and drains the offline queue).
 - **Publisher → server**: `DefaultMqttClientProcessor#reSendPendingPublish` replays unacked QoS1/2 messages after a reconnect — `PUBREL` when the PUBREC phase was reached, otherwise `PUBLISH` with `DUP=1`, keeping the original packet id.
-- **Persistent session**: a session is persistent only when `cleanStart=false` **and** the expiry interval is non-zero. For MQTT 3.1.1 the expiry comes from `v311IdleSessionTimeoutSeconds` (default 0 = not persistent), so a 3.1.1 client sending `cleanSession=false` still gets a non-persistent session unless that value is configured.
+- **Persistent session**: 按协议分支判定。MQTT 3.1.1：`Clean Session = false` 即持久会话（`v311IdleSessionTimeoutSeconds` 默认 0 = 永久保留）；MQTT 5.0：由 `Session Expiry Interval` 决定（缺省/0 = 连接关闭即结束，`0xFFFFFFFF` = 永久），`Clean Start` 只决定是否丢弃旧状态。**不要再用「过期时长 > 0」反推持久性** —— 永久会话的时长就是 0。
 - **Drop points that log a WARN**: offline message dropped for a non-persistent session, offline queue overflow (drops the oldest), in-flight window overflow (drops the oldest).
 - Retry policy lives in the library only as *configuration* — there is no library-imposed retry/back-pressure policy, the operator decides.
 
