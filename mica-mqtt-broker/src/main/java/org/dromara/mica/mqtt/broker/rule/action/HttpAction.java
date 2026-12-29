@@ -18,6 +18,7 @@ package org.dromara.mica.mqtt.broker.rule.action;
 
 import net.dreamlu.mica.net.utils.hutool.StrUtil;
 import org.dromara.mica.mqtt.broker.rule.RuleContext;
+import org.dromara.mica.mqtt.broker.rule.util.UrlValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,7 +52,9 @@ public class HttpAction implements Action {
 	public HttpAction(String name, String url, String method, String contentType,
 					int timeoutMs, Map<String, String> headers) {
 		this.name = name == null || name.isEmpty() ? "http" : name;
-		this.url = url;
+		// SSRF 防护：加载期校验协议与主机（仅 http/https，拒绝回环/链路本地地址），
+		// 坏配置在规则安装时即暴露，而不是运行期才失败
+		this.url = UrlValidator.validate(url);
 		this.method = method == null || method.isEmpty() ? "POST" : method.toUpperCase();
 		this.contentType = contentType == null ? "application/octet-stream" : contentType;
 		this.timeoutMs = timeoutMs > 0 ? timeoutMs : 3000;
@@ -72,6 +75,8 @@ public class HttpAction implements Action {
 			conn.setReadTimeout(timeoutMs);
 			conn.setDoInput(true);
 			conn.setUseCaches(false);
+			// SSRF 防护：禁止跨协议重定向跟随（http -> file:/jar: 等）
+			conn.setInstanceFollowRedirects(false);
 			conn.setRequestProperty("Content-Type", contentType);
 			if (headers != null) {
 				for (Map.Entry<String, String> e : headers.entrySet()) {

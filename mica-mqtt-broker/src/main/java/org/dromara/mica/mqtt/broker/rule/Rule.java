@@ -251,14 +251,18 @@ public final class Rule {
 		}
 
 		public Builder addAction(ActionRef ref) {
-			this.actions.add(ref);
+			// 与 topicFilter 的 requireNonNull 一致：null 在构建期即拒绝，
+			// 避免畸形配置在运行期以 NPE 形式被静默吞掉（规则持久化却永不生效）
+			this.actions.add(Objects.requireNonNull(ref, "ActionRef is required"));
 			return this;
 		}
 
 		public Builder actions(List<ActionRef> refs) {
 			this.actions.clear();
 			if (refs != null) {
-				this.actions.addAll(refs);
+				for (ActionRef ref : refs) {
+					this.actions.add(Objects.requireNonNull(ref, "ActionRef is required"));
+				}
 			}
 			return this;
 		}

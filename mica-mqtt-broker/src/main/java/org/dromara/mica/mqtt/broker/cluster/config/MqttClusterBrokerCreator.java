@@ -95,6 +95,16 @@ public class MqttClusterBrokerCreator {
 	private RuleEngine ruleEngine;
 	private TemplateServices templateServices;
 	/**
+	 * 规则引擎首次包装 messageListener 之前的原始监听器。
+	 * <p>
+	 * {@link #rollbackStartup()} 回滚启动失败时必须还原它：{@code setupRuleEngine()}
+	 * 会把当前 listener 包装进 {@code MqttFunctionMessageListener}，若不还原，
+	 * 重试 {@code start()} 会把上一轮包装后的 listener 再次包装，消息链嵌套已停止的
+	 * 旧引擎的函数管理器，且包装层随失败-重试次数不断叠加。
+	 */
+	private IMqttMessageListener originalMessageListener;
+	private boolean originalMessageListenerCaptured;
+	/**
 	 * 启动前登记的规则加载器：在引擎首次 start 之前装进 RuleManager，
 	 * 保证 loadAll 与 setListener 各执行一次。
 	 */
@@ -304,6 +314,12 @@ public class MqttClusterBrokerCreator {
 		// 用新的 MqttFunctionManager 接管 messageListener（关键修正：在 build 之前替换）
 		MqttFunctionManager fnMgr = new MqttFunctionManager();
 		final Object prevListener = serverCreator.getMessageListener();
+		// 首次包装前记录原始 listener，供启动失败回滚还原（见 rollbackStartup）
+		if (!originalMessageListenerCaptured) {
+			originalMessageListener = prevListener instanceof IMqttMessageListener
+				? (IMqttMessageListener) prevListener : null;
+			originalMessageListenerCaptured = true;
+		}
 		if (prevListener instanceof IMqttMessageListener) {
 			final IMqttMessageListener delegate = (IMqttMessageListener) prevListener;
 			// 老的 listener 透传，注册到 #
@@ -557,10 +573,72 @@ public class MqttClusterBrokerCreator {
 				mqttServer.start();
 			}
 		} catch (Exception e) {
+			// 启动失败时回滚已启动的资源，避免存储句柄泄漏与半启动状态
+			rollbackStartup();
 			started.set(false);
 			throw new RuntimeException("Failed to start MqttClusterBroker", e);
 		}
 		return mqttServer;
+	}
+
+	/**
+	 * 启动失败时回滚已启动的资源，使 {@link #start()} 可被干净地重试。
+	 * <p>
+	 * 失败分支只复位 {@code started} 标志是不够的：{@code buildInternal()} 已产生大量副作用——
+	 * {@code clusterStorage} 已启动、规则引擎已挂载、关闭钩子已注册、{@code builtServer}
+	 * 已缓存。若不清理，重试 {@code start()} 会因 {@code builtServer} 缓存命中直接返回
+	 * 半启动实例（不会重建、不会重新绑定集群端口），且已启动的 H2 存储句柄无人释放。
+	 * </p>
+	 * <p>
+	 * 清理顺序与 {@link #shutdown()} 保持一致：先停集群（释放端口），再停规则引擎
+	 * （释放 action 持有的 MQTT 客户端），再关模板服务，最后停存储。
+	 * </p>
+	 */
+	private synchronized void rollbackStartup() {
+		if (clusterManager != null) {
+			try {
+				clusterManager.stopCluster();
+			} catch (Exception e) {
+				logger.warn("[Cluster] Failed to stop clusterManager during rollback", e);
+			}
+			clusterManager = null;
+		}
+		if (ruleEngine != null) {
+			try {
+				ruleEngine.stop();
+			} catch (Exception e) {
+				logger.warn("[Cluster] Failed to stop ruleEngine during rollback", e);
+			}
+			ruleEngine = null;
+		}
+		if (templateServices != null) {
+			try {
+				templateServices.close();
+			} catch (Exception e) {
+				logger.warn("[Cluster] Failed to close templateServices during rollback", e);
+			}
+			templateServices = null;
+		}
+		if (clusterStorage != null) {
+			try {
+				clusterStorage.stop();
+			} catch (Exception e) {
+				logger.warn("[Cluster] Failed to stop clusterStorage during rollback", e);
+			}
+			clusterStorage = null;
+		}
+		// 关键：清空构建缓存，让重试的 buildInternal() 走完整重建路径，
+		// 而不是命中已停止的旧实例。ruleManager 一并清空：重试时
+		// setupRuleEngine() 会据此重建 RuleManager 并重新登记加载器。
+		this.builtServer = null;
+		this.clusterSessionManager = null;
+		this.ruleManager = null;
+		// 还原原始 messageListener：否则重试时 setupRuleEngine() 会把上一轮包装出的
+		// MqttFunctionMessageListener 再次包装，消息链嵌套已停止旧引擎的函数管理器，
+		// 且包装层随失败-重试次数不断叠加（batch4 审核发现 #19）。
+		if (originalMessageListenerCaptured) {
+			serverCreator.messageListener(originalMessageListener);
+		}
 	}
 
 	public MqttServerCreator getServerCreator() {

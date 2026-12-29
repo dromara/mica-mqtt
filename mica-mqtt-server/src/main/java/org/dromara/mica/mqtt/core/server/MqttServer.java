@@ -642,10 +642,14 @@ public final class MqttServer {
 		if (subscribeList == null || subscribeList.isEmpty()) {
 			return false;
 		}
-		MqttProperties properties = rewriteProperties(topic, message.getProperties(),
+		MqttProperties originalProperties = message.getProperties();
+		MqttProperties properties = rewriteProperties(topic, originalProperties,
 			message.getPublishReceivedAt(), message.getTimestamp());
-		if (properties == null) {
-			// 消息已过期，整条丢弃
+		if (properties == null && originalProperties != null) {
+			// 消息已过期，整条丢弃。
+			// 注意：rewriteProperties 对无 MQTT 5.0 属性（null）的消息原样返回 null
+			// （MQTT 3.1.1 的 publish 全部如此，集群跨节点转发也走这里），
+			// 不能把这种情况当成过期，否则 3.1.1 消息会被静默丢弃。
 			return false;
 		}
 		MqttQoS qos = MqttQoS.valueOf(message.getQos());
@@ -757,8 +761,10 @@ public final class MqttServer {
 			}
 			if (propertyId == MqttPropertyType.MESSAGE_EXPIRY_INTERVAL.value()
 				&& expiryInterval != null && elapsedSeconds > 0) {
-				// remaining 已在上方计算且保证 > 0
-				newProperties.add(new IntegerProperty(propertyId, (int) remaining));
+				// remaining 已在上方计算且保证 > 0；spec 3.3.2.3.3 该属性为 4 字节无符号整数，
+				// 超大无符号值（>= 0x80000000）回写时饱和截断，避免 (int) 强转溢出为负数
+				int remainingSeconds = remaining > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) remaining;
+				newProperties.add(new IntegerProperty(propertyId, remainingSeconds));
 			} else {
 				newProperties.add(property);
 			}

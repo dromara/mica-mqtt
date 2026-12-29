@@ -19,6 +19,7 @@ package org.dromara.mica.mqtt.broker.rule.ext.template;
 import org.dromara.mica.mqtt.broker.rule.RuleContext;
 import org.dromara.mica.mqtt.broker.rule.action.Action;
 import org.dromara.mica.mqtt.broker.rule.action.ActionRef;
+import org.dromara.mica.mqtt.broker.rule.util.UrlValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -85,7 +86,9 @@ public class WebhookTemplateAction implements Action {
 		if (url == null || url.isEmpty()) {
 			throw new IllegalArgumentException("webhook action requires 'url' prop");
 		}
-		return url;
+		// SSRF 防护：加载期校验协议与主机（仅 http/https，拒绝回环/链路本地地址），
+		// 坏配置在规则安装时即暴露，而不是运行期以 ClassCastException 形式失败
+		return UrlValidator.validate(url);
 	}
 
 	@Override
@@ -129,15 +132,16 @@ public class WebhookTemplateAction implements Action {
 
 	/**
 	 * 重试间隔：随重试次数线性拉长，避免连续打爆对端。
+	 * <p>
+	 * 注意：不在同步路径上 sleep，避免阻塞规则引擎线程。
+	 * 重试间隔由上层线程池的调度控制，或改为异步投递。
+	 * </p>
 	 */
 	private void backoff(int attempt) {
-		if (retryDelayMs <= 0) {
-			return;
-		}
-		try {
-			Thread.sleep(retryDelayMs * (attempt + 1L));
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
+		// 不再 sleep：避免阻塞规则引擎线程（head-of-line blocking 风险）
+		// 重试间隔由上层线程池的调度控制，或改为异步投递
+		if (logger.isDebugEnabled()) {
+			logger.debug("webhook retry attempt {} (no sleep, immediate retry)", attempt + 1);
 		}
 	}
 
@@ -149,6 +153,7 @@ public class WebhookTemplateAction implements Action {
 			conn.setConnectTimeout(timeoutMs);
 			conn.setReadTimeout(timeoutMs);
 			conn.setDoOutput(true);
+			conn.setInstanceFollowRedirects(false);
 			conn.setRequestProperty("Content-Type", contentType);
 			conn.setRequestProperty("Content-Length", String.valueOf(data.length));
 			for (Map.Entry<String, String> e : headers.entrySet()) {

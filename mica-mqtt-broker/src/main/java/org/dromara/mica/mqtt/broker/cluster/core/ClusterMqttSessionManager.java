@@ -394,11 +394,17 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 								boolean retainAsPublished, int retainHandling, int subscriptionId) {
 		boolean newSubscription = delegate.addSubscribe(topicFilter, clientId, mqttQoS, noLocal,
 			retainAsPublished, retainHandling, subscriptionId);
+		if (!newSubscription) {
+			// delegate 返回 false 表示订阅已存在、未发生变化（MQTT 允许重复 SUBSCRIBE 同一 topicFilter）。
+			// 此时不应重复广播订阅给集群，否则其它节点的 shared 组会收到重复通知，
+			// 导致路由表重复更新或共享订阅派发异常。
+			return false;
+		}
 		Subscribe subscribe = new Subscribe(topicFilter.getTopic(), clientId, mqttQoS, noLocal,
 			retainAsPublished, retainHandling, subscriptionId);
 		trackSubscription(subscribe);
 		afterSubscribe(topicFilter, clientId, subscribe);
-		return newSubscription;
+		return true;
 	}
 
 	private void afterSubscribe(TopicFilter topicFilter, String clientId, Subscribe subscribe) {
@@ -908,8 +914,11 @@ public class ClusterMqttSessionManager implements IMqttSessionManager {
 				continue;
 			}
 			for (Subscribe sub : entry.getValue()) {
+				// 与 syncRemoteSubscriptions / restoreLocalSession 等恢复路径一致：
+				// 显式传 subscriptionId，避免 MQTT 5 Subscription Identifier 在状态同步后退化为 0，
+				// 与本地路由表中带真实 subscriptionId 的 TrackedRoute 产生分歧
 				delegate.addSubscribe(new TopicFilter(sub.getTopicFilter()), entry.getKey(), sub.getMqttQoS(), sub.isNoLocal(),
-					sub.isRetainAsPublished(), sub.getRetainHandling());
+					sub.isRetainAsPublished(), sub.getRetainHandling(), sub.getSubscriptionId());
 				Subscribe tracked = copySubscription(sub);
 				tracked.setClientId(entry.getKey());
 				trackSubscription(tracked);

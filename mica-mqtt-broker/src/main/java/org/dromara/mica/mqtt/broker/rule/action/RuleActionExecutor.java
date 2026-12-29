@@ -21,9 +21,6 @@ import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -72,11 +69,6 @@ public class RuleActionExecutor implements AutoCloseable {
 	private final ExecutorService executor;
 
 	/**
-	 * 超时看门狗：单线程，负责在规则执行超时后中断规则任务。
-	 */
-	private final ScheduledExecutorService watchdog;
-
-	/**
 	 * 用默认参数创建线程池。
 	 */
 	public RuleActionExecutor() {
@@ -99,7 +91,6 @@ public class RuleActionExecutor implements AutoCloseable {
 			new ArrayBlockingQueue<>(queue),
 			new NamedThreadFactory(),
 			new ThreadPoolExecutor.AbortPolicy());
-		this.watchdog = Executors.newSingleThreadScheduledExecutor(new NamedThreadFactory(POOL_NAME + "-watchdog"));
 		logger.info("Rule action pool started: core={}, max={}, queue={}", core, max, queue);
 	}
 
@@ -123,17 +114,6 @@ public class RuleActionExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * 延时执行一次任务（用于超时看门狗）。
-	 *
-	 * @param task    任务
-	 * @param delayMs 延时（毫秒）
-	 * @return 调度句柄
-	 */
-	public ScheduledFuture<?> schedule(Runnable task, long delayMs) {
-		return watchdog.schedule(task, delayMs, TimeUnit.MILLISECONDS);
-	}
-
-	/**
 	 * @return 线程池是否已关闭
 	 */
 	public boolean isShutdown() {
@@ -141,11 +121,14 @@ public class RuleActionExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * 关闭线程池：先拒绝新任务，再等待正在执行的任务结束。
+	 * 关闭线程池：先拒绝新任务，再等待正在执行的任务结束，超时则强制中断。
+	 * <p>
+	 * 规则执行的超时中断由 {@code RuleEngine} 的独立看门狗调度线程负责，
+	 * 与本线程池无关；这里只负责 executor 自身的收尾。
+	 * </p>
 	 */
 	@Override
 	public void close() {
-		watchdog.shutdownNow();
 		executor.shutdown();
 		try {
 			if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
@@ -161,16 +144,8 @@ public class RuleActionExecutor implements AutoCloseable {
 	 * 守护线程工厂，线程名带序号便于排查。
 	 */
 	private static final class NamedThreadFactory implements ThreadFactory {
-		private final String prefix;
+		private final String prefix = POOL_NAME;
 		private final AtomicInteger idx = new AtomicInteger();
-
-		NamedThreadFactory() {
-			this(POOL_NAME);
-		}
-
-		NamedThreadFactory(String prefix) {
-			this.prefix = prefix;
-		}
 
 		@Override
 		public Thread newThread(Runnable r) {

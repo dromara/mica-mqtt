@@ -27,6 +27,8 @@ import org.dromara.mica.mqtt.codec.message.MqttPublishMessage;
 import org.dromara.mica.mqtt.codec.message.header.MqttFixedHeader;
 import org.dromara.mica.mqtt.codec.message.header.MqttPublishVariableHeader;
 import org.dromara.mica.mqtt.core.server.func.MqttFunctionManager;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.io.BufferedReader;
@@ -51,6 +53,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * @author L.cm
  */
 class HttpActionTest {
+
+	/**
+	 * 测试使用本地 {@link TinyHttpServer}（127.0.0.1），需通过 UrlValidator 的
+	 * 测试逃逸口显式允许回环；测试结束后恢复，避免影响同 JVM 的其它用例。
+	 */
+	@BeforeAll
+	static void allowLoopbackForLocalTestServer() {
+		System.setProperty("mqtt.rule.ssrf.allowLoopback", "true");
+	}
+
+	@AfterAll
+	static void restoreLoopbackSetting() {
+		System.clearProperty("mqtt.rule.ssrf.allowLoopback");
+	}
 
 	@Test
 	void sendsPayloadToEndpoint() throws Exception {

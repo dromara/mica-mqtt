@@ -18,7 +18,6 @@ package org.dromara.mica.mqtt.broker.rule.ext.template;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import com.github.benmanes.caffeine.cache.Expiry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,27 +57,18 @@ public class AlertCenter {
 	private final Deque<AlertEvent> ring = new ArrayDeque<>();
 	private final List<AlertNotifier> notifiers = new CopyOnWriteArrayList<>();
 	private final ExecutorService dispatchExecutor;
+	/**
+	 * 去重缓存：只保留容量上限。
+	 * <p>
+	 * 窗口判定完全由代码内 {@code now - prev.ts < windowMs} 完成（见 {@link #isDuplicate}）。
+	 * 早期实现还叠加了 Caffeine 自定义 Expiry（按条目 windowMs 过期），与代码判定语义重叠
+	 * 且不一致：Caffeine 的惰性清理时机不可控，compute 的 remapping 也不刷新过期时间，
+	 * 两套机制并存时「刷新窗口起点」的语义无法保证。现移除 Expiry，仅靠容量上限兜底。
+	 * </p>
+	 */
 	private final Cache<String, DedupeEntry> dedupeCache = Caffeine.newBuilder()
-		.maximumSize(10_000)
-		.expireAfter(new Expiry<String, DedupeEntry>() {
-			@Override
-			public long expireAfterCreate(String key, DedupeEntry value, long currentTime) {
-				return value.expireAfterNanos();
-			}
-
-			@Override
-			public long expireAfterUpdate(String key, DedupeEntry value, long currentTime,
-										  long currentDuration) {
-				return value.expireAfterNanos();
-			}
-
-			@Override
-			public long expireAfterRead(String key, DedupeEntry value, long currentTime,
-										long currentDuration) {
-				return currentDuration;
-			}
-		})
-		.build();
+	 .maximumSize(10_000)
+	 .build();
 
 	public AlertCenter() {
 		this(defaultExecutor());
@@ -119,7 +109,7 @@ public class AlertCenter {
 	}
 
 	/**
-	 * 同 dedupeKey 在窗口内重复触发时返回 {@code true}，并刷新窗口起点。
+	 * 同 dedupeKey 在窗口内重复触发时返回 {@code true}，并刷新窗口起点（滑动窗口）。
 	 */
 	private boolean isDuplicate(AlertEvent event) {
 		String dedupeKey = event.getDedupeKey();
@@ -132,8 +122,9 @@ public class AlertCenter {
 		dedupeCache.asMap().compute(dedupeKey, (key, prev) -> {
 			if (prev != null && now - prev.ts < windowMs) {
 				duplicate[0] = true;
-				return prev;
 			}
+			// 无论是否重复都刷新窗口起点：持续性告警在窗口内保持静默，
+			// 只有安静满一个窗口后才再次放行（滑动窗口语义，见方法 javadoc）
 			return new DedupeEntry(now, windowMs);
 		});
 		return duplicate[0];
@@ -181,10 +172,6 @@ public class AlertCenter {
 		private DedupeEntry(long ts, long windowMs) {
 			this.ts = ts;
 			this.windowMs = windowMs;
-		}
-
-		private long expireAfterNanos() {
-			return TimeUnit.MILLISECONDS.toNanos(windowMs);
 		}
 	}
 }

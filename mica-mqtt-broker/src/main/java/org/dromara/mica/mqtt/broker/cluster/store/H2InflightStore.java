@@ -225,6 +225,9 @@ public class H2InflightStore implements InflightStore {
 					}
 				});
 			}
+			// 等待清理任务落盘：返回的计数必须与方法结束后 map 中实际被移除的记录数一致，
+			// 否则调用方（容量告警、指标上报）会在记录仍排队时就得到虚假成功
+			drainWriterQueue();
 			logger.debug("[InflightStore] Removed {} expired inflight records", toRemove.size());
 		}
 		return toRemove.size();

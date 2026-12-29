@@ -44,7 +44,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -70,6 +74,16 @@ public class RuleEngine {
 	private final PayloadCodecRegistry codecRegistry;
 	private final RuleActionExecutor actionExecutor;
 	private final ConcurrentMap<String, RuleFunctionListener> listenerMap = new ConcurrentHashMap<>();
+	
+	/**
+	 * 看门狗调度线程池：独立于 actionExecutor，避免规则任务饱和时超时保护失效。
+	 * 单线程足够：看门狗任务只检查 Future 状态并取消，不执行重活。
+	 */
+	private final ScheduledExecutorService watchdogScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+		Thread t = new Thread(r, "rule-watchdog-scheduler");
+		t.setDaemon(true);
+		return t;
+	});
 
 	/**
 	 * 构造。
@@ -128,6 +142,16 @@ public class RuleEngine {
 		// （actionRegistry.clear() 会停止 MqttAction 客户端等），避免在途任务
 		// 撞上刚被关闭的客户端或告警执行器
 		actionExecutor.close();
+		// 关闭独立的看门狗调度线程池
+		watchdogScheduler.shutdownNow();
+		try {
+			if (!watchdogScheduler.awaitTermination(2, TimeUnit.SECONDS)) {
+				logger.warn("watchdogScheduler did not terminate within 2s");
+			}
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			logger.warn("watchdogScheduler shutdown interrupted");
+		}
 		ruleManager.stop();
 	}
 
@@ -276,12 +300,21 @@ public class RuleEngine {
 				future = actionExecutor.submit(() -> {
 					try {
 						executeRule(ctx, currentAction, cancelled);
+					} catch (Exception e) {
+						// 防御：executeRule 理论上已吞掉所有异常；若 InterruptedException
+						// 逃逸到这里，立即清除中断标志，避免污染下一个复用该 worker 的任务
+						Thread.interrupted();
+						logger.error("rule {} execution escaped", rule.getId(), e);
 					} finally {
 						// 任务完成即取消看门狗，避免已完成的执行在定时队列里无界堆积
 						Future<?> watchdog = watchdogRef.get();
 						if (watchdog != null) {
 							watchdog.cancel(false);
 						}
+						// 清除中断标志：看门狗超时用 future.cancel(true) 中断本线程，
+						// 若 action 把 InterruptedException 吞掉，标志会残留下来，
+						// 导致下一个复用该 worker 的任务被误判为 cancelled 而整条跳过
+						Thread.interrupted();
 					}
 				});
 			} catch (java.util.concurrent.RejectedExecutionException e) {
@@ -390,18 +423,25 @@ public class RuleEngine {
 			return;
 		}
 		String ruleId = ctx.getRule().getId();
-		Future<?> watchdog = actionExecutor.schedule(() -> {
-			if (future.isDone()) {
-				return;
-			}
-			cancelled.set(Boolean.TRUE);
-			future.cancel(true);
-			String actionName = currentAction.get();
-			metrics.recordFailure(ruleId, actionName == null ? "-" : actionName, timeoutMs);
-			logger.error("rule {} timeout after {}ms, action {} cancelled",
-				ruleId, timeoutMs, actionName == null ? "-" : actionName);
-		}, timeoutMs);
-		watchdogRef.set(watchdog);
+		try {
+			// 使用独立的看门狗调度线程池，避免 actionExecutor 饱和时超时保护失效
+			ScheduledFuture<?> watchdog = watchdogScheduler.schedule(() -> {
+				if (future.isDone()) {
+					return;
+				}
+				cancelled.set(Boolean.TRUE);
+				future.cancel(true);
+				String actionName = currentAction.get();
+				metrics.recordFailure(ruleId, actionName == null ? "-" : actionName, timeoutMs);
+				logger.error("rule {} timeout after {}ms, action {} cancelled",
+					ruleId, timeoutMs, actionName == null ? "-" : actionName);
+			}, timeoutMs, TimeUnit.MILLISECONDS);
+			watchdogRef.set(watchdog);
+		} catch (java.util.concurrent.RejectedExecutionException e) {
+			// 看门狗调度线程池饱和（极端情况）：降级为无超时执行，记录指标
+			logger.warn("rule {} watchdog scheduling rejected, timeout protection disabled", ruleId);
+			// 不抛异常，让规则任务继续执行（无超时保护）
+		}
 	}
 
 	/**

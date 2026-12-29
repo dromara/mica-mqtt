@@ -32,6 +32,7 @@ import org.dromara.mica.mqtt.broker.rule.RuleContext;
 import org.dromara.mica.mqtt.broker.rule.matcher.RuleMatcher;
 import org.dromara.mica.mqtt.broker.rule.matcher.RuleMatcherFactory;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -235,23 +236,63 @@ public class AviatorExprMatcher {
 	}
 
 	/**
-	 * {@code env(key)} / {@code env(key, defaultValue)}：读取环境变量。
+	 * 环境变量白名单前缀（逗号分隔，如 {@code MQTT_RULE_ENV_PREFIXES=APP_,MQTT_}）。
 	 * <p>
-	 * 沙箱模式下系统属性访问受限，读不到时返回默认值。
+	 * {@code env()} 只允许读取以白名单前缀开头的变量。规则条件表达式通常由配置 /
+	 * 管理端下发，能配置表达式的人未必可信；不设白名单时 {@code env('DB_PASSWORD')}
+	 * 之类即可读取进程内任意凭据，再经 webhook / alert 模板回显，构成凭据泄露路径。
+	 * 白名单为空（默认）时 {@code env()} 一律返回 null / 默认值。
+	 * </p>
+	 */
+	private static final String[] ENV_ALLOWED_PREFIXES = resolveEnvPrefixes();
+
+	private static String[] resolveEnvPrefixes() {
+		String value = System.getenv("MQTT_RULE_ENV_PREFIXES");
+		if (value == null || value.trim().isEmpty()) {
+			return new String[0];
+		}
+		String[] parts = value.split(",");
+		List<String> prefixes = new ArrayList<>(parts.length);
+		for (String part : parts) {
+			String trimmed = part.trim();
+			if (!trimmed.isEmpty()) {
+				prefixes.add(trimmed);
+			}
+		}
+		return prefixes.toArray(new String[0]);
+	}
+
+	private static boolean isEnvAllowed(String key) {
+		if (key == null || key.isEmpty()) {
+			return false;
+		}
+		for (String prefix : ENV_ALLOWED_PREFIXES) {
+			if (key.startsWith(prefix)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * {@code env(key)} / {@code env(key, defaultValue)}：读取白名单内的环境变量。
+	 * <p>
+	 * 只允许读取以 {@code MQTT_RULE_ENV_PREFIXES} 声明的前缀开头的变量，
+	 * 白名单为空（默认）时一律不可读，返回默认值。
 	 * </p>
 	 */
 	private static final class EnvFunction extends AbstractFunction {
 		@Override
 		public AviatorObject call(Map<String, Object> env, AviatorObject arg1) {
 			String key = FunctionUtils.getStringValue(arg1, env);
-			return wrap(System.getenv(key));
+			return wrap(isEnvAllowed(key) ? System.getenv(key) : null);
 		}
 
 		@Override
 		public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2) {
 			String key = FunctionUtils.getStringValue(arg1, env);
 			String defaultValue = FunctionUtils.getStringValue(arg2, env);
-			String value = System.getenv(key);
+			String value = isEnvAllowed(key) ? System.getenv(key) : null;
 			return wrap(value == null ? defaultValue : value);
 		}
 
