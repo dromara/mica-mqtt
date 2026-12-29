@@ -42,11 +42,14 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 
 /**
  * 下行窗口（Receive Maximum）回归测试：
@@ -133,6 +136,10 @@ class ReceiveMaximumTest {
 	void resumeReplay_respectsReceiveMaximum() throws Exception {
 		String clientId = CLIENT_ID + "-" + System.nanoTime();
 		List<String> received = new CopyOnWriteArrayList<>();
+		// 服务端发送顺序以 packetId 递增为准：客户端监听器经多线程 mqttExecutor 异步派发，
+		// received 的写入顺序不保证等于线路到达顺序（Linux 高负载下实测会乱序）。
+		// 记录 (packetId -> payload)，断言前按 packetId 排序，才能稳定检验服务端回放的 FIFO 契约。
+		Map<Integer, String> payloadByPacketId = new ConcurrentHashMap<>();
 		CountDownLatch allReceived = new CountDownLatch(3);
 
 		MqttClient subscriber = awaitConnected(clientId, true, 1, 3600);
@@ -177,6 +184,8 @@ class ReceiveMaximumTest {
 		MqttClient reconnected = awaitConnected(clientId, false, 1, 3600,
 			(context, topic, message, payload) -> {
 				received.add(new String(payload, StandardCharsets.UTF_8));
+				payloadByPacketId.put(message.variableHeader().packetId(),
+					new String(payload, StandardCharsets.UTF_8));
 				allReceived.countDown();
 			});
 		Assertions.assertTrue(allReceived.await(20, TimeUnit.SECONDS),
@@ -184,9 +193,13 @@ class ReceiveMaximumTest {
 		sampler.interrupt();
 
 		Assertions.assertEquals(3, received.size());
-		Assertions.assertEquals("msg-1", received.get(0));
-		Assertions.assertEquals("msg-2", received.get(1));
-		Assertions.assertEquals("msg-3", received.get(2));
+		List<String> sendOrder = payloadByPacketId.entrySet().stream()
+			.sorted(Map.Entry.comparingByKey())
+			.map(Map.Entry::getValue)
+			.collect(Collectors.toList());
+		Assertions.assertEquals(java.util.Arrays.asList("msg-1", "msg-2", "msg-3"), sendOrder,
+			"offline replay must send messages in FIFO order (packetId ascending = server send order), captured: "
+				+ payloadByPacketId);
 		Assertions.assertTrue(maxInflight.get() <= 1,
 			"downstream in-flight must not exceed the client Receive Maximum, actual: " + maxInflight.get());
 		Assertions.assertTrue(waitUntil(() -> sessionManager.getOfflineMessageCount(clientId) == 0),
