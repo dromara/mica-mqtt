@@ -1095,7 +1095,13 @@ public class MqttClusterManager {
 			response.setStatus(SessionTakeoverResponseMessage.STATUS_NOT_FOUND);
 		} else {
 			byte[] sessionBytes = clusterStorage.getSessionStore().loadRaw(request.getClientId());
-			if (sessionBytes == null) {
+			SessionStore.Session persisted = sessionBytes == null ? null
+				: clusterStorage.getSessionStore().load(request.getClientId());
+			if (sessionBytes == null || persisted == null || persisted.isCleanSession()) {
+				// clean 会话没有可接管状态（spec 3.1.2.11.2）：旧属主的断线清理可能还没执行完
+				// （remove → sessionStore.delete 是异步的），残留记录不能当作可接管会话回给
+				// 新属主 —— 否则新属主会据此广播 discard，把新会话刚铺开的路由一并清掉。
+				// 与 setSessionStore 重启时丢弃 clean 会话的策略保持一致。
 				response.setStatus(SessionTakeoverResponseMessage.STATUS_NOT_FOUND);
 			} else {
 				response.setStatus(SessionTakeoverResponseMessage.STATUS_OK);
@@ -1198,6 +1204,17 @@ public class MqttClusterManager {
 				// 新 owner 上只清掉旧会话遗留的在途消息，
 				// 不能动客户端刚建立的订阅（新会话刚订阅的主题会被误删）
 				sessionManager.discardInflight(clientId);
+			}
+			// 兜底：新会话若已在本节点建立订阅路由，说明新路由已通过 SUBSCRIBE_NOTIFY
+			// 铺到各节点，此时再广播 discard 会把各节点刚建的新路由一并清掉
+			// （takeover 是异步两跳，客户端 SUBSCRIBE 通常先到）。跳过广播，
+			// 旧会话残留路由由后续节点清理兜底。
+			boolean newSessionAlreadySubscribed = sessionManager != null && sessionManager.hasSession(clientId);
+			if (newSessionAlreadySubscribed) {
+				logger.info("[Cluster] Session takeover discard skipped, new session already subscribed: client={} from={}",
+					clientId, sourceNode);
+				metrics.sessionTakeoverSucceededInc();
+				return;
 			}
 			logger.info("[Cluster] Session takeover discarded (clean start): client={} from={}", clientId, sourceNode);
 			SessionMigratedNotifyMessage discardNotify = new SessionMigratedNotifyMessage();
