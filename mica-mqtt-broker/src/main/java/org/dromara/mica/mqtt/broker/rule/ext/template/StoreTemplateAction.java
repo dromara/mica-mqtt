@@ -52,7 +52,7 @@ import java.util.concurrent.ConcurrentMap;
  *   name: device-history
  *   props:
  *     storage: memory
- *     filter: "payload.temperature > 80"
+ *     filter: "payload.temperature &gt; 80"
  *     maxRows: 10000
  * </pre>
  *

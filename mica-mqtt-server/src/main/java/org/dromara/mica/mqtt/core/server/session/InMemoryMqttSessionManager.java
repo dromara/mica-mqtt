@@ -65,7 +65,7 @@ public class InMemoryMqttSessionManager implements IMqttSessionManager {
 	 * PUBLISH 等待队列（PR7 / Receive Maximum 限流回补）。
 	 * <p>
 	 * 客户端维度的 FIFO 队列，存储"待发送"的 PUBLISH 快照（{@link org.dromara.mica.mqtt.core.server.model.PublishBacklogEntry}）。
-	 * 当 in-flight 数达到 Receive Maximum 上限时，QoS>0 的 PUBLISH 被缓存到这里，
+	 * 当 in-flight 数达到 Receive Maximum 上限时，{@code QoS>0} 的 PUBLISH 被缓存到这里，
 	 * 直到 PUBACK/PUBCOMP 释放 in-flight 配额后由 {@code MqttServer.drainPublishBacklog} 出队发送。
 	 * <p>
 	 * 用 ConcurrentLinkedQueue 而非 BlockingQueue：入队不需要阻塞（应用层只需在 publish 时尝试一次）；

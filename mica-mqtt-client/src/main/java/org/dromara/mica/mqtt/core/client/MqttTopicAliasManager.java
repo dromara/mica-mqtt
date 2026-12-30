@@ -91,7 +91,7 @@ public class MqttTopicAliasManager {
 	 * <p>
 	 * 三种情况：
 	 * <ol>
-	 *     <li>业务方已在 properties 中显式设置 {@code TopicAlias} → 同步 topic -> alias 映射；</li>
+	 *     <li>业务方已在 properties 中显式设置 {@code TopicAlias} → 同步 {@code topic -> alias} 映射；</li>
 	 *     <li>topic 已在映射中（已注册过 alias）→ 把 topic 置空串，properties 加 {@code TopicAlias}；</li>
 	 *     <li>topic 未在映射中 → 分配新 alias（如果未达上限），保留 topic 不变；</li>
 	 * </ol>
@@ -184,7 +184,7 @@ public class MqttTopicAliasManager {
 	}
 
 	/**
-	 * 注册 topic -> alias 映射（业务方显式调用或内部使用）。
+	 * 注册 {@code topic -> alias} 映射（业务方显式调用或内部使用）。
 	 */
 	public void registerAlias(String topic, int alias) {
 		if (topic == null || topic.isEmpty() || alias < 1) {

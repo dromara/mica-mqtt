@@ -69,7 +69,7 @@ public class InflightTtlCleaner {
 
 	/**
 	 * Number of inflight records above which a WARN alert is logged.
-	 * Corresponds to the "inflight 滞后堆积告警（>10w 条告警）" requirement.
+	 * Corresponds to the "inflight 滞后堆积告警（&gt;10w 条告警）" requirement.
 	 */
 	static final long ALERT_THRESHOLD = 100_000L;
 

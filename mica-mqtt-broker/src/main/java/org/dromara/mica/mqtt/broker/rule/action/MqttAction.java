@@ -44,12 +44,12 @@ public class MqttAction implements Action, AutoCloseable {
 	private static final Logger logger = LoggerFactory.getLogger(MqttAction.class);
 
 	/**
-	 * 客户端连接缓存：连接键 -> 已连接的客户端。
+	 * 客户端连接缓存：连接键 → 已连接的客户端。
 	 */
 	private static final ConcurrentMap<String, MqttClient> CLIENT_CACHE = new ConcurrentHashMap<>();
 
 	/**
-	 * 连接键 -> 引用计数：同一连接当前被多少个 action 持有。
+	 * 连接键 → 引用计数：同一连接当前被多少个 action 持有。
 	 * <p>
 	 * 计数归零时才真正断开连接：规则删除 / 更新会关闭对应 action，
 	 * 但同一连接键可能仍被其它规则使用，直接断开会打断它们的转发。

@@ -55,7 +55,7 @@ public class TrieTopicManager {
 	 */
 	public static final BinaryOperator<Byte> MAX_QOS = (a, b) -> (a > b) ? a : b;
 	/**
-	 * 非通配普通订阅：topicFilter -> {clientId: encoded_byte}
+	 * 非通配普通订阅：topicFilter → {clientId: encoded_byte}
 	 * 生产环境精确 topic 占绝大多数，Map 直存避免前缀树每层 Node 的双 Map 开销
 	 */
 	private final Map<String, Map<String, Byte>> exactSubscriptions = new ConcurrentHashMap<>();
@@ -173,7 +173,7 @@ public class TrieTopicManager {
 	 * 添加订阅（MQTT 5.0 完整选项 + Subscription Identifier）。
 	 * <p>
 	 * subscriptionId == 0 时与旧版 {@link #addSubscribe(TopicFilter, String, int, boolean, boolean, int)} 行为一致（不写入 subscriptionId 存储）。
-	 * subscriptionId > 0 时写入 {@code subscriptionIds}，供后续 {@link #searchSubscribe(String)} 时回带。
+	 * {@code subscriptionId > 0} 时写入 {@code subscriptionIds}，供后续 {@link #searchSubscribe(String)} 时回带。
 	 *
 	 * @param subscriptionId Subscription Identifier，0 表示未设置
 	 * @return true 表示新增订阅，false 表示替换已有订阅

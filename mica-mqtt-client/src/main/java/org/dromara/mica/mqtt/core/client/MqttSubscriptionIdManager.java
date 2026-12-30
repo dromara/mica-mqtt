@@ -43,7 +43,7 @@ public class MqttSubscriptionIdManager {
 	/**
 	 * 分配下一个可用的 Subscription Identifier。
 	 *
-	 * @return 下一个 ID（>= 1）
+	 * @return 下一个 ID（{@code >= 1}）
 	 * @throws IllegalStateException 当达到上限
 	 */
 	public int nextId() {
