@@ -29,7 +29,7 @@ public final class RetryProcessor<T extends MqttMessage> {
 	private BiConsumer<MqttFixedHeader, T> handler;
 	private T originalMessage;
 	/**
-	 * 重传次数上限，<= 0 表示不重传。
+	 * 重传次数上限，{@code <= 0} 表示不重传。
 	 */
 	private int maxRetryCount = DEFAULT_PUBLISH_RETRY_COUNT;
 	/**
@@ -77,7 +77,7 @@ public final class RetryProcessor<T extends MqttMessage> {
 	/**
 	 * 设置重传策略，需在 {@link #start(TimerTaskService)} 之前调用。
 	 *
-	 * @param maxRetryCount    重传次数上限，<= 0 表示不重传
+	 * @param maxRetryCount    重传次数上限，{@code <= 0} 表示不重传
 	 * @param retryIntervalSecs 重传间隔（秒）
 	 */
 	public void setRetryPolicy(int maxRetryCount, int retryIntervalSecs) {

@@ -93,6 +93,7 @@ public class MqttClusterConfig {
 	 * <p>
 	 * Controls how one subscriber is selected from a shared-subscription group when
 	 * a message is published.  Built-in values:
+	 * </p>
 	 * <ul>
 	 *   <li>{@code "local_first"} <strong>(default)</strong> — prefer subscribers on the same node</li>
 	 *   <li>{@code "round_robin"} — fair rotation within each group counter</li>
@@ -100,7 +101,6 @@ public class MqttClusterConfig {
 	 *   <li>{@code "hash_client"} — deterministic hash of message ID + group</li>
 	 *   <li>{@code "sticky"} — always route to the same subscriber per group</li>
 	 * </ul>
-	 * </p>
 	 */
 	private String sharedSubStrategy = "local_first";
 

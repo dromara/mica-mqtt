@@ -30,7 +30,7 @@ public final class MqttPendingQos2Publish {
 	/**
 	 * 设置重传策略，需在启动重传定时器之前调用。
 	 *
-	 * @param maxRetryCount     重传次数上限，<= 0 表示不重传
+	 * @param maxRetryCount     重传次数上限，{@code <= 0} 表示不重传
 	 * @param retryIntervalSecs 重传间隔（秒）
 	 */
 	public void setRetryPolicy(int maxRetryCount, int retryIntervalSecs) {

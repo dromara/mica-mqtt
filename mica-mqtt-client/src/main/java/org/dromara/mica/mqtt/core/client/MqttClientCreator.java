@@ -250,7 +250,7 @@ public final class MqttClientCreator {
 	 */
 	private int pendingPublishQueueSize = 10;
 	/**
-	 * QoS1/2 消息重传次数上限（首次发送之后最多再重传几次），<= 0 表示不重传，默认：5
+	 * QoS1/2 消息重传次数上限（首次发送之后最多再重传几次），{@code <= 0} 表示不重传，默认：5
 	 * <p>
 	 * 重传次数耗尽不代表消息被丢弃：消息仍保留在客户端 session 中，重连时会补发。
 	 */
@@ -458,7 +458,7 @@ public final class MqttClientCreator {
 	/**
 	 * 设置 QoS1/2 消息重传次数上限。
 	 *
-	 * @param publishRetryCount 重传次数上限，<= 0 表示不重传
+	 * @param publishRetryCount 重传次数上限，{@code <= 0} 表示不重传
 	 * @return this
 	 */
 	public MqttClientCreator publishRetryCount(int publishRetryCount) {

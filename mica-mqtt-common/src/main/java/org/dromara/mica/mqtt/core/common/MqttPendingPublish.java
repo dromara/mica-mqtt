@@ -71,7 +71,7 @@ public final class MqttPendingPublish {
 	 * <p>
 	 * 需在启动重传定时器之前调用，否则本次重传仍使用默认策略。
 	 *
-	 * @param maxRetryCount     重传次数上限，<= 0 表示不重传
+	 * @param maxRetryCount     重传次数上限，{@code <= 0} 表示不重传
 	 * @param retryIntervalSecs 重传间隔（秒）
 	 */
 	public void setRetryPolicy(int maxRetryCount, int retryIntervalSecs) {
@@ -81,6 +81,8 @@ public final class MqttPendingPublish {
 
 	/**
 	 * 是否占用当前连接的下行额度。
+	 *
+	 * @return 是否占用下行额度
 	 */
 	public boolean isQuotaOccupied() {
 		return quotaOccupied;
@@ -102,6 +104,8 @@ public final class MqttPendingPublish {
 
 	/**
 	 * 是否已在当前连接上续发过。
+	 *
+	 * @return 是否已在当前连接上续发过
 	 */
 	public boolean isResumed() {
 		return resumed;
